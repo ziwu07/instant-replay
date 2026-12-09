@@ -16,7 +16,9 @@
 #include <pipewire/stream.h>
 
 #include <spa/debug/types.h>
+#include <spa/param/audio/format-utils.h>
 #include <spa/param/video/format-utils.h>
+#include <spa/pod/dynamic.h>
 
 #include <systemd/sd-bus-protocol.h>
 #include <systemd/sd-bus.h>
@@ -26,14 +28,16 @@
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_drm.h>
 #include <libavutil/hwcontext_vulkan.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
+#include <libavutil/samplefmt.h>
 
 #include <libdrm/drm_fourcc.h>
-#include <spa/pod/dynamic.h>
 
 #include "instant-replay-common.h"
 
@@ -45,7 +49,9 @@
 #define CAPTURE_STARTED_TOKEN "capture_token"
 #define PATH_MAX_LENGTH 128
 
-struct FFmpegData {
+#define TARGET_NODE "XONAR SOUND CARD Analog Stereo"
+
+struct FFmpegVideoData {
   AVCodecContext *avctx;
   AVRational time_base;
   AVBufferRef *device_ref;
@@ -79,15 +85,26 @@ struct PipeWireVideoData {
   u32 height;
 };
 
+struct FFmpegAudioData {
+  AVCodecContext *avctx;
+  AVFrame *frame;
+  AVPacket *pkt;
+  AVFormatContext *ofmt_ctx;
+  AVStream *out_stream;
+};
+
 struct PipeWireAudioData {
   struct pw_core *core;
   struct pw_registry *registry;
   struct pw_stream *stream;
-  i32 fd;
+  struct pw_context *context;
+  enum spa_audio_format format;
+  u32 rate;
 };
 
 struct Data {
-  struct FFmpegData ffmpeg_data;
+  struct FFmpegVideoData ffmpeg_video;
+  struct FFmpegAudioData ffmpeg_audio;
   struct PipeWireVideoData pipewire_video;
   struct PipeWireAudioData pipewire_audio;
   struct pw_main_loop *loop;
@@ -101,6 +118,7 @@ struct Data {
   struct pw_buffer *pending_buffers[8];
   u32 pending_head;
   u32 pending_tail;
+  u32 init;
 };
 
 internal u32 has_vk_extension(const c8 *const *extensions, i32 count, const c8 *name) {
@@ -485,12 +503,12 @@ internal const struct pw_core_events core_events = {
     .error = on_error,
 };
 
-internal void init_vulkan_device(struct FFmpegData *data) {
+internal void init_vulkan_device(struct FFmpegVideoData *data) {
   i32 ret = av_hwdevice_ctx_create(&data->device_ref, AV_HWDEVICE_TYPE_VULKAN, NULL, NULL, 0);
   expect(ret == 0, "av_hwdevice_ctx_create(Vulkan)");
 }
 
-internal void init_filter_graph(struct FFmpegData *data, u32 width, u32 height, enum AVColorSpace color_space, enum AVColorRange color_range) {
+internal void init_filter_graph(struct FFmpegVideoData *data, u32 width, u32 height, enum AVColorSpace color_space, enum AVColorRange color_range) {
   const AVFilter *buffersrc = avfilter_get_by_name("buffer");
   const AVFilter *convert = avfilter_get_by_name("libplacebo");
   const AVFilter *buffersink = avfilter_get_by_name("buffersink");
@@ -544,7 +562,7 @@ internal void init_filter_graph(struct FFmpegData *data, u32 width, u32 height, 
   expect(ret >= 0, "avfilter_graph_config");
 }
 
-internal void init_ffmpeg(struct FFmpegData *data, u32 width, u32 height, enum AVPixelFormat capture_format, enum AVColorSpace color_space, enum AVColorRange color_range) {
+internal void init_ffmpeg_video(struct FFmpegVideoData *data, u32 width, u32 height, enum AVPixelFormat capture_format, enum AVColorSpace color_space, enum AVColorRange color_range) {
   const AVCodec *codec = avcodec_find_encoder_by_name("av1_vulkan");
   expect(codec != 0, "avcodec_find_encoder_by_name");
   data->avctx = avcodec_alloc_context3(codec);
@@ -607,7 +625,7 @@ internal void init_ffmpeg(struct FFmpegData *data, u32 width, u32 height, enum A
   init_filter_graph(data, width, height, color_space, color_range);
 }
 
-internal void test_save_mkv(struct FFmpegData *data) {
+internal void test_save_mkv(struct FFmpegVideoData *data) {
   i32 ret = avformat_alloc_output_context2(&data->ofmt_ctx, 0, 0, "output.mkv");
   expect(ret >= 0);
   expect(data->ofmt_ctx);
@@ -630,7 +648,7 @@ internal void test_save_mkv(struct FFmpegData *data) {
   expect(ret >= 0);
 }
 
-internal void test_save_mkv_pkt(struct FFmpegData *data) {
+internal void test_save_mkv_pkt(struct FFmpegVideoData *data) {
   av_packet_rescale_ts(data->pkt, data->avctx->time_base, data->out_stream->time_base);
 
   data->pkt->stream_index = data->out_stream->index;
@@ -645,7 +663,7 @@ internal void test_save_mkv_pkt(struct FFmpegData *data) {
   av_packet_unref(data->pkt);
 }
 
-internal void test_save_mkv_done(struct FFmpegData *data) {
+internal void test_save_mkv_done(struct FFmpegVideoData *data) {
   av_write_trailer(data->ofmt_ctx);
   if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
     avio_closep(&data->ofmt_ctx->pb);
@@ -654,7 +672,54 @@ internal void test_save_mkv_done(struct FFmpegData *data) {
   avformat_free_context(data->ofmt_ctx);
 }
 
-internal void on_param_changed(void *userdata, u32 id, const struct spa_pod *param) {
+internal void test_save_opus(struct FFmpegAudioData *data) {
+  i32 ret = avformat_alloc_output_context2(&data->ofmt_ctx, 0, 0, "output.opus");
+  expect(ret >= 0);
+  expect(data->ofmt_ctx);
+
+  data->out_stream = avformat_new_stream(data->ofmt_ctx, 0);
+  expect(data->out_stream);
+
+  ret = avcodec_parameters_from_context(data->out_stream->codecpar, data->avctx);
+  expect(ret >= 0);
+
+  data->out_stream->codecpar->codec_tag = 0;
+  data->out_stream->time_base = data->avctx->time_base;
+
+  if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
+    ret = avio_open(&data->ofmt_ctx->pb, "output.opus", AVIO_FLAG_WRITE);
+    expect(ret >= 0);
+  }
+
+  ret = avformat_write_header(data->ofmt_ctx, 0);
+  expect(ret >= 0);
+}
+
+internal void test_save_opus_pkt(struct FFmpegAudioData *data) {
+  av_packet_rescale_ts(data->pkt, data->avctx->time_base, data->out_stream->time_base);
+
+  data->pkt->stream_index = data->out_stream->index;
+
+  i32 ret = av_interleaved_write_frame(data->ofmt_ctx, data->pkt);
+  if (unlikely(ret < 0)) {
+    fprintf(stderr, "ERROR: av_interleaved_write_frame: %s (pts=%ld dts=%ld duration=%ld flags=0x%x size=%d)\n", av_err2str(ret), (long)data->pkt->pts, (long)data->pkt->dts, (long)data->pkt->duration,
+            data->pkt->flags, data->pkt->size);
+  }
+  expect(ret >= 0);
+
+  av_packet_unref(data->pkt);
+}
+
+internal void test_save_opus_done(struct FFmpegAudioData *data) {
+  av_write_trailer(data->ofmt_ctx);
+  if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
+    avio_closep(&data->ofmt_ctx->pb);
+  }
+
+  avformat_free_context(data->ofmt_ctx);
+}
+
+internal void on_param_changed_video(void *userdata, u32 id, const struct spa_pod *param) {
   struct Data *d = userdata;
 
   if (param == 0 || id != SPA_PARAM_Format) {
@@ -734,10 +799,14 @@ internal void on_param_changed(void *userdata, u32 id, const struct spa_pod *par
 
   d->pipewire_video.format_negotiated = 1;
   puts("format fixated, requesting DMABUF buffers");
-  pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
+  if (d->init) {
+    pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
+  } else {
+    d->init = 1;
+  }
 }
 
-internal void on_process(void *userdata) {
+internal void on_process_video(void *userdata) {
   struct Data *d = userdata;
   struct pw_buffer *b;
   struct spa_buffer *buf;
@@ -748,7 +817,7 @@ internal void on_process(void *userdata) {
     return;
   }
 
-  if (unlikely(d->ffmpeg_data.avctx == 0)) {
+  if (unlikely(d->ffmpeg_video.avctx == 0)) {
     pw_stream_queue_buffer(d->pipewire_video.stream, b);
     return;
   }
@@ -757,7 +826,7 @@ internal void on_process(void *userdata) {
 
   struct spa_meta_header *h = spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*h));
   if (unlikely(h == 0)) {
-    fail_stream(d, "buffer is missing SPA_META_Header");
+    fail_stream(d, "video buffer is missing SPA_META_Header");
     pw_stream_queue_buffer(d->pipewire_video.stream, b);
     return;
   }
@@ -785,7 +854,7 @@ internal void on_process(void *userdata) {
     d->printed_buffer = 1;
   }
 
-  struct FFmpegData *ff = &d->ffmpeg_data;
+  struct FFmpegVideoData *ff = &d->ffmpeg_video;
   memset(&ff->drm_desc, 0, sizeof(ff->drm_desc));
   ff->drm_desc.nb_objects = (i32)planes;
   ff->drm_desc.nb_layers = 1;
@@ -856,10 +925,10 @@ internal void on_process(void *userdata) {
   }
 }
 
-internal const struct pw_stream_events stream_events = {
+internal const struct pw_stream_events stream_events_video = {
     PW_VERSION_STREAM_EVENTS,
-    .param_changed = on_param_changed,
-    .process = on_process,
+    .param_changed = on_param_changed_video,
+    .process = on_process_video,
 };
 
 internal i32 closed_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
@@ -875,14 +944,14 @@ internal void setup_pipewire_video(struct Data *data) {
 
   // 6945795ns->s for my primary monitor
   // TODO: get this number dynamically from pipewire
-  data->ffmpeg_data.time_base = (AVRational){.num = 1'389'159, .den = 200'000'000};
+  data->ffmpeg_video.time_base = (AVRational){.num = 1'389'159, .den = 200'000'000};
   data->first = -1;
 
-  init_vulkan_device(&data->ffmpeg_data);
+  init_vulkan_device(&data->ffmpeg_video);
   const VkFormat *vk_formats = av_vkfmt_from_pixfmt(AV_PIX_FMT_BGRA);
   expect(vk_formats != 0 && vk_formats[0] != VK_FORMAT_UNDEFINED, "av_vkfmt_from_pixfmt(BGRA)");
   u64 *modifiers = 0;
-  u32 num_modifiers = vulkan_drm_modifiers(data->ffmpeg_data.device_ref, vk_formats[0], &modifiers);
+  u32 num_modifiers = vulkan_drm_modifiers(data->ffmpeg_video.device_ref, vk_formats[0], &modifiers);
   expect(num_modifiers != 0);
 
   struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL);
@@ -907,9 +976,9 @@ internal void setup_pipewire_video(struct Data *data) {
   expect(data->pipewire_video.registry != 0, "pw_core_get_registry");
 
   // TODO: name
-  data->pipewire_video.stream = pw_stream_new(data->pipewire_video.core, "screen-capture", props);
+  data->pipewire_video.stream = pw_stream_new(data->pipewire_video.core, "instant-replay", props);
   expect(data->pipewire_video.stream != 0);
-  pw_stream_add_listener(data->pipewire_video.stream, &data->pipewire_video.stream_listener, &stream_events, data);
+  pw_stream_add_listener(data->pipewire_video.stream, &data->pipewire_video.stream_listener, &stream_events_video, data);
 
   ret = sd_bus_match_signal(data->pipewire_video.bus, 0, 0, 0, "org.freedesktop.portal.Session", "Closed", closed_handler, data);
   expect(ret >= 0);
@@ -956,6 +1025,135 @@ internal void setup_pipewire_video(struct Data *data) {
   modifiers = 0;
 }
 
+internal void on_param_changed_audio(void *userdata, u32 id, const struct spa_pod *param) {
+  struct Data *d = (struct Data *)userdata;
+  if (param == NULL || id != SPA_PARAM_Format) {
+    return;
+  }
+  struct spa_audio_info_raw info;
+  i32 ret = spa_format_audio_raw_parse(param, &info);
+  expect(ret >= 0);
+  d->pipewire_audio.format = info.format;
+  d->pipewire_audio.rate = info.rate;
+  printf("Got params: %u Hz, %u ch, %u\n", info.rate, info.channels, info.format);
+  if (d->init) {
+    pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
+  } else {
+    d->init = 1;
+  }
+}
+
+internal void on_process_audio(void *userdata) {
+  struct Data *d = (struct Data *)userdata;
+  struct pw_buffer *b;
+  struct spa_buffer *buf;
+
+  b = pw_stream_dequeue_buffer(d->pipewire_audio.stream);
+  if (unlikely(b == 0)) {
+    pw_log_warn("out of buffers: %m");
+    return;
+  }
+
+  buf = b->buffer;
+
+  if (unlikely(buf->datas[0].data == NULL)) {
+    pw_stream_queue_buffer(d->pipewire_audio.stream, b);
+    return;
+  }
+
+  struct pw_time t;
+  pw_stream_get_time_n(d->pipewire_audio.stream, &t, sizeof(t));
+
+  struct spa_data *sd = buf->datas;
+  u32 size = sd->chunk->size;
+  i32 stride = sd->chunk->stride;
+  u8 *data = (u8 *)sd->data + sd->chunk->offset % sd->maxsize;
+  u32 n_frames = size / (u32)stride;
+  f32 *samples = (f32 *)data;
+  printf("size: %u, stride: %u, n_frames: %u\n", size, stride, n_frames);
+
+  struct FFmpegAudioData *ff = &d->ffmpeg_audio;
+  // TODO: fill frame
+
+  i32 ret = avcodec_send_frame(ff->avctx, ff->frame);
+  expect(ret == 0);
+  while (1) {
+    ret = avcodec_receive_packet(ff->avctx, ff->pkt);
+    if (ret != 0) {
+      break;
+    }
+    test_save_opus_pkt(ff);
+  }
+
+  pw_stream_queue_buffer(d->pipewire_audio.stream, b);
+  return;
+}
+
+internal const struct pw_stream_events stream_events_audio = {
+    PW_VERSION_STREAM_EVENTS,
+    .param_changed = on_param_changed_audio,
+    .process = on_process_audio,
+};
+
+internal void setup_pipewire_audio(struct Data *data) {
+  struct PipeWireAudioData *pw = &data->pipewire_audio;
+  pw->context = pw_context_new(pw_main_loop_get_loop(data->loop), 0, 0);
+  expect(pw->context != 0);
+  pw->core = pw_context_connect(pw->context, 0, 0);
+  expect(pw->core != 0);
+  pw_core_add_listener(pw->core, &(struct spa_hook){}, &core_events, data);
+  pw->registry = pw_core_get_registry(pw->core, PW_VERSION_REGISTRY, 0);
+  struct pw_properties *props =
+      pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Monitor", PW_KEY_STREAM_CAPTURE_SINK, "true", PW_KEY_TARGET_OBJECT, TARGET_NODE, NULL);
+  pw->stream = pw_stream_new(pw->core, "instant-replay", props);
+  pw_stream_add_listener(pw->stream, &(struct spa_hook){}, &stream_events_audio, data);
+  u8 buffer[2048];
+  struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+  const u32 num_params = 1;
+  const struct spa_pod *params[num_params];
+  params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .channels = 2, .rate = 48000));
+  i32 ret = pw_stream_connect(pw->stream, PW_DIRECTION_INPUT, PW_ID_ANY, (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params, num_params);
+  expect(ret == 0);
+}
+
+internal void init_ffmpeg_audio(struct FFmpegAudioData *data, u32 sample_rate) {
+  const AVCodec *codec = avcodec_find_encoder_by_name("libopus");
+  expect(codec != 0, "avcodec_find_encoder_by_name");
+  data->avctx = avcodec_alloc_context3(codec);
+  expect(data->avctx != 0, "avcodec_alloc_context3");
+  data->avctx->sample_fmt = AV_SAMPLE_FMT_FLT;
+  data->avctx->sample_rate = (i32)sample_rate;
+  data->avctx->bit_rate = 64'000;
+  av_channel_layout_default(&data->avctx->ch_layout, 2);
+  AVDictionary *opts = NULL;
+  // "application" can be "voip", "audio", or "lowdelay"
+  av_dict_set(&opts, "application", "audio", 0);
+  // VBR mode: "off", "on", "constrained"
+  av_dict_set(&opts, "vbr", "on", 0);
+  // Complexity 0-10 (10 is highest quality)
+  av_dict_set(&opts, "compression_level", "10", 0);
+  // Frame duration in ms (2.5, 5, 10, 20, 40, 60)
+  av_dict_set(&opts, "frame_duration", "20", 0);
+
+  i32 ret = avcodec_open2(data->avctx, codec, &opts);
+  expect(ret == 0);
+  av_dict_free(&opts);
+
+  data->frame = av_frame_alloc();
+  expect(data->frame != 0);
+  data->pkt = av_packet_alloc();
+  expect(data->pkt != 0);
+
+  data->frame->nb_samples = data->avctx->frame_size;
+  data->frame->format = data->avctx->sample_fmt;
+  data->frame->sample_rate = data->avctx->sample_rate;
+
+  av_channel_layout_copy(&data->frame->ch_layout, &data->avctx->ch_layout);
+
+  ret = av_frame_get_buffer(data->frame, 0);
+  expect(ret == 0);
+}
+
 internal void signal_handler(void *userdata, i32 signal) {
   (void)signal;
   struct Data *d = (struct Data *)userdata;
@@ -975,6 +1173,7 @@ int main(int argc, char *argv[]) {
   expect(data.loop != 0);
 
   setup_pipewire_video(&data);
+  setup_pipewire_audio(&data);
 
   pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGINT, signal_handler, &data);
   pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGHUP, signal_handler, &data);
@@ -986,53 +1185,75 @@ int main(int argc, char *argv[]) {
   if (unlikely(data.failed != 0)) {
     goto cleanup;
   }
+  expect(data.pipewire_video.format_negotiated == 1 && data.pipewire_audio.rate != 0);
 
-  init_ffmpeg(&data.ffmpeg_data, data.pipewire_video.width, data.pipewire_video.height, data.capture_format, data.color_space, data.color_range);
-  test_save_mkv(&data.ffmpeg_data);
+  init_ffmpeg_video(&data.ffmpeg_video, data.pipewire_video.width, data.pipewire_video.height, data.capture_format, data.color_space, data.color_range);
+  init_ffmpeg_audio(&data.ffmpeg_audio, data.pipewire_audio.rate);
+  test_save_mkv(&data.ffmpeg_video);
+  test_save_opus(&data.ffmpeg_audio);
   pw_main_loop_run(data.loop);
 
-  if (data.ffmpeg_data.avctx != 0) {
-    (void)av_buffersrc_add_frame_flags(data.ffmpeg_data.buffersrc_ctx, NULL, 0);
-    while (av_buffersink_get_frame(data.ffmpeg_data.buffersink_ctx, data.ffmpeg_data.nv12_frame) >= 0) {
-      while ((ret = avcodec_send_frame(data.ffmpeg_data.avctx, data.ffmpeg_data.nv12_frame)) == AVERROR(EAGAIN)) {
-        while (avcodec_receive_packet(data.ffmpeg_data.avctx, data.ffmpeg_data.pkt) == 0) {
-          test_save_mkv_pkt(&data.ffmpeg_data);
+  if (data.ffmpeg_video.avctx != 0) {
+    (void)av_buffersrc_add_frame_flags(data.ffmpeg_video.buffersrc_ctx, NULL, 0);
+    while (av_buffersink_get_frame(data.ffmpeg_video.buffersink_ctx, data.ffmpeg_video.nv12_frame) >= 0) {
+      while ((ret = avcodec_send_frame(data.ffmpeg_video.avctx, data.ffmpeg_video.nv12_frame)) == AVERROR(EAGAIN)) {
+        while (avcodec_receive_packet(data.ffmpeg_video.avctx, data.ffmpeg_video.pkt) == 0) {
+          test_save_mkv_pkt(&data.ffmpeg_video);
         }
       }
-      av_frame_unref(data.ffmpeg_data.nv12_frame);
+      av_frame_unref(data.ffmpeg_video.nv12_frame);
       pending_queue_one(&data);
     }
     pending_queue_all(&data);
 
-    while ((ret = avcodec_send_frame(data.ffmpeg_data.avctx, NULL)) == AVERROR(EAGAIN)) {
-      while (avcodec_receive_packet(data.ffmpeg_data.avctx, data.ffmpeg_data.pkt) == 0) {
-        test_save_mkv_pkt(&data.ffmpeg_data);
+    while ((ret = avcodec_send_frame(data.ffmpeg_video.avctx, NULL)) == AVERROR(EAGAIN)) {
+      while (avcodec_receive_packet(data.ffmpeg_video.avctx, data.ffmpeg_video.pkt) == 0) {
+        test_save_mkv_pkt(&data.ffmpeg_video);
       }
     }
-    while (avcodec_receive_packet(data.ffmpeg_data.avctx, data.ffmpeg_data.pkt) == 0) {
-      test_save_mkv_pkt(&data.ffmpeg_data);
+    while (avcodec_receive_packet(data.ffmpeg_video.avctx, data.ffmpeg_video.pkt) == 0) {
+      test_save_mkv_pkt(&data.ffmpeg_video);
     }
-    test_save_mkv_done(&data.ffmpeg_data);
+    test_save_mkv_done(&data.ffmpeg_video);
   }
 
+  ret = avcodec_send_frame(data.ffmpeg_audio.avctx, 0);
+  expect(ret == 0);
+  while (1) {
+    ret = avcodec_receive_packet(data.ffmpeg_audio.avctx, data.ffmpeg_audio.pkt);
+    if (ret != 0) {
+      break;
+    }
+    test_save_opus_pkt(&data.ffmpeg_audio);
+  }
+  test_save_opus_done(&data.ffmpeg_audio);
+
 cleanup:
-  avfilter_graph_free(&data.ffmpeg_data.filter_graph);
-  av_frame_free(&data.ffmpeg_data.drm_frame);
-  av_frame_free(&data.ffmpeg_data.nv12_frame);
-  av_packet_free(&data.ffmpeg_data.pkt);
-  avcodec_free_context(&data.ffmpeg_data.avctx);
-  av_buffer_unref(&data.ffmpeg_data.src_frames_ref);
-  av_buffer_unref(&data.ffmpeg_data.frames_ref);
-  av_buffer_unref(&data.ffmpeg_data.device_ref);
+  avfilter_graph_free(&data.ffmpeg_video.filter_graph);
+  av_frame_free(&data.ffmpeg_video.drm_frame);
+  av_frame_free(&data.ffmpeg_video.nv12_frame);
+  av_packet_free(&data.ffmpeg_video.pkt);
+  avcodec_free_context(&data.ffmpeg_video.avctx);
+  av_buffer_unref(&data.ffmpeg_video.src_frames_ref);
+  av_buffer_unref(&data.ffmpeg_video.frames_ref);
+  av_buffer_unref(&data.ffmpeg_video.device_ref);
+
+  av_packet_free(&data.ffmpeg_audio.pkt);
+  av_frame_free(&data.ffmpeg_audio.frame);
+  avcodec_free_context(&data.ffmpeg_audio.avctx);
 
   pending_queue_all(&data);
   pw_stream_destroy(data.pipewire_video.stream);
+  pw_stream_destroy(data.pipewire_audio.stream);
   pw_proxy_destroy((struct pw_proxy *)data.pipewire_video.registry);
+  pw_proxy_destroy((struct pw_proxy *)data.pipewire_audio.registry);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), dbus_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), wl_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), signal_source);
   pw_core_disconnect(data.pipewire_video.core);
+  pw_core_disconnect(data.pipewire_audio.core);
   pw_context_destroy(data.pipewire_video.context);
+  pw_context_destroy(data.pipewire_audio.context);
   pw_main_loop_destroy(data.loop);
 
   sd_bus_flush_close_unref(data.pipewire_video.bus);
