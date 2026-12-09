@@ -67,6 +67,7 @@ struct Data {
   struct FFmpegData ffmpeg_data;
   struct pw_core *core;
   struct pw_main_loop *loop;
+  struct pw_registry *registry;
   struct pw_stream *stream;
   struct spa_hook stream_listener;
   struct spa_hook core_listener;
@@ -910,6 +911,14 @@ int main(int argc, char *argv[]) {
 
   ret = pw_core_add_listener(data.core, &data.core_listener, &core_events, &data);
 
+  // xdg-desktop-portal leaves a registry on the connection it hands over via
+  // OpenPipeWireRemote (id 2 in the client id space), and its global events can
+  // still be in flight. Allocate our own registry for that id before creating
+  // the stream so those events are parsed as registry events instead of being
+  // misdelivered to the stream's ClientNode proxy, which also gets id 2.
+  data.registry = pw_core_get_registry(data.core, PW_VERSION_REGISTRY, 0);
+  expect(data.registry != 0, "pw_core_get_registry");
+
   // TODO: name
   data.stream = pw_stream_new(data.core, "screen-capture", props);
   expect(data.stream != 0);
@@ -1011,6 +1020,7 @@ cleanup:
 
   pending_queue_all(&data);
   pw_stream_destroy(data.stream);
+  pw_proxy_destroy((struct pw_proxy *)data.registry);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), dbus_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), wl_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), signal_source);

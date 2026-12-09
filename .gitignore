@@ -3,6 +3,7 @@ pipewire
 kwin
 obs-studio
 xdg-desktop-portal
+xdg-desktop-portal-kde
 instant-replay
 *.mkv
 *.txt
