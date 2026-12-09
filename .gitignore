@@ -2,6 +2,7 @@ ffmpeg
 pipewire
 kwin
 obs-studio
+xdg-desktop-portal
 instant-replay
 *.mkv
 *.txt

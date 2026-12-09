@@ -237,7 +237,9 @@ internal void call_method_screen_cast(sd_bus *bus, const c8 *member, sd_bus_mess
 }
 
 struct State {
-  volatile u32 node_id;
+  volatile u64 pipewire_serial;
+  volatile u32 pipewire_serial_received;
+  volatile u32 start_finished;
   volatile u32 session_created;
   volatile u32 source_selected;
   c8 session_handle[PATH_MAX_LENGTH];
@@ -294,46 +296,68 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
     expect(ret >= 0);
     while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0) {
       const c8 *key;
-      sd_bus_message_read_basic(m, 's', &key);
-      if (memcmp(key, "streams", sizeof("streams")) == 0) {
-        sd_bus_message_enter_container(m, SD_BUS_TYPE_VARIANT, "a(ua{sv})");
-        while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, "(ua{sv})")) > 0) {
-          while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_STRUCT, "ua{sv}")) > 0) {
-            // TODO: using node_id is deprecated
-            expect(state->node_id == 0);
-            u32 node_id;
-            ret = sd_bus_message_read_basic(m, 'u', &node_id);
+      ret = sd_bus_message_read_basic(m, 's', &key);
+      expect(ret >= 0);
+      const c8 *variant_signature;
+      ret = sd_bus_message_peek_type(m, 0, &variant_signature);
+      expect(ret >= 0);
+      ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_VARIANT, variant_signature);
+      expect(ret >= 0);
+      if (memcmp(key, "streams", sizeof("streams")) == 0 && memcmp(variant_signature, "a(ua{sv})", sizeof("a(ua{sv})")) == 0) {
+        ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, "(ua{sv})");
+        expect(ret >= 0);
+        while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_STRUCT, "ua{sv}")) > 0) {
+          // Deprecated in version 6: targeting by node ID can misidentify a
+          // reused ID. The pipewire-serial property below is authoritative.
+          u32 node_id;
+          ret = sd_bus_message_read_basic(m, 'u', &node_id);
+          expect(ret >= 0);
+          (void)node_id;
+          ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, "{sv}");
+          expect(ret >= 0);
+          while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0) {
+            const c8 *stream_key;
+            ret = sd_bus_message_read_basic(m, 's', &stream_key);
             expect(ret >= 0);
-            state->node_id = node_id;
-            ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, "{sv}");
+            const c8 *stream_signature;
+            ret = sd_bus_message_peek_type(m, 0, &stream_signature);
             expect(ret >= 0);
-            while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0) {
-              const c8 *key1;
-              const c8 *variant_signature;
-              ret = sd_bus_message_read_basic(m, 's', &key1);
+            ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_VARIANT, stream_signature);
+            expect(ret >= 0);
+            if (memcmp(stream_key, "pipewire-serial", sizeof("pipewire-serial")) == 0 && memcmp(stream_signature, "t", sizeof("t")) == 0) {
+              u64 serial;
+              ret = sd_bus_message_read_basic(m, 't', &serial);
               expect(ret >= 0);
-              ret = sd_bus_message_peek_type(m, 0, &variant_signature);
+              state->pipewire_serial = serial;
+              state->pipewire_serial_received = 1;
+            } else {
+              ret = sd_bus_message_skip(m, stream_signature);
               expect(ret >= 0);
-              ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_VARIANT, variant_signature);
-              expect(ret >= 0);
-              if (memcmp(variant_signature, "s", sizeof("s")) == 0) {
-                const c8 *str_value;
-                ret = sd_bus_message_read_basic(m, 's', &str_value);
-                expect(ret >= 0);
-              } else if (memcmp(variant_signature, "i", sizeof("i")) == 0) {
-                i32 int_value;
-                ret = sd_bus_message_read_basic(m, 'i', &int_value);
-                expect(ret >= 0);
-              } else if (memcmp(variant_signature, "b", sizeof("b")) == 0) {
-                i32 bool_value;
-                ret = sd_bus_message_read_basic(m, 'b', &bool_value);
-                expect(ret >= 0);
-              }
             }
+            ret = sd_bus_message_exit_container(m);
+            expect(ret >= 0);
+            ret = sd_bus_message_exit_container(m);
+            expect(ret >= 0);
           }
+          ret = sd_bus_message_exit_container(m);
+          expect(ret >= 0);
+          ret = sd_bus_message_exit_container(m);
+          expect(ret >= 0);
         }
+        ret = sd_bus_message_exit_container(m);
+        expect(ret >= 0);
+      } else {
+        ret = sd_bus_message_skip(m, variant_signature);
+        expect(ret >= 0);
       }
+      ret = sd_bus_message_exit_container(m);
+      expect(ret >= 0);
+      ret = sd_bus_message_exit_container(m);
+      expect(ret >= 0);
     }
+    ret = sd_bus_message_exit_container(m);
+    expect(ret >= 0);
+    state->start_finished = 1;
   } else {
     fprintf(stderr, "Error, unknown %s\n", path);
   }
@@ -342,7 +366,7 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
 
 struct PipeWireInfo {
   sd_bus *bus;
-  u32 node_id;
+  u64 pipewire_serial;
   i32 fd;
 };
 
@@ -370,8 +394,9 @@ internal void screen_cast_portal(struct PipeWireInfo *info) {
                           "persist_mode", "u", 0);
   WAIT_FOR_BUS_PROCESS(info->bus, state.source_selected);
   call_method_screen_cast(info->bus, "Start", 0, "osa{sv}", state.session_handle, "", 1, "handle_token", "s", CAPTURE_STARTED_TOKEN);
-  WAIT_FOR_BUS_PROCESS(info->bus, state.node_id != 0);
-  info->node_id = state.node_id;
+  WAIT_FOR_BUS_PROCESS(info->bus, state.start_finished);
+  expect(state.pipewire_serial_received, "portal did not provide pipewire-serial (requires ScreenCast version 6)");
+  info->pipewire_serial = state.pipewire_serial;
   sd_bus_message *reply = 0;
   call_method_screen_cast(info->bus, "OpenPipeWireRemote", &reply, "oa{sv}", state.session_handle, 0);
   i32 fd;
@@ -757,10 +782,10 @@ internal void on_process(void *userdata) {
 
   struct FFmpegData *ff = &d->ffmpeg_data;
   memset(&ff->drm_desc, 0, sizeof(ff->drm_desc));
-  ff->drm_desc.nb_objects = planes;
+  ff->drm_desc.nb_objects = (i32)planes;
   ff->drm_desc.nb_layers = 1;
   ff->drm_desc.layers[0].format = DRM_FORMAT_ARGB8888;
-  ff->drm_desc.layers[0].nb_planes = planes;
+  ff->drm_desc.layers[0].nb_planes = (i32)planes;
 
   for (u32 i = 0; i < planes; i++) {
     struct spa_data *sd = &buf->datas[i];
@@ -874,6 +899,10 @@ int main(int argc, char *argv[]) {
   expect(data.loop != 0);
   struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL);
   expect(props != 0);
+  // Version 6 targets the stream by its never-reused object serial instead of
+  // the deprecated, reusable node ID.
+  ret = pw_properties_setf(props, PW_KEY_TARGET_OBJECT, "%lu", pipewire_info.pipewire_serial);
+  expect(ret >= 0, "pw_properties_setf(PW_KEY_TARGET_OBJECT)");
   struct pw_context *context = pw_context_new(pw_main_loop_get_loop(data.loop), 0, 0);
   expect(context != 0);
   data.core = pw_context_connect_fd(context, pipewire_info.fd, 0, 0);
@@ -889,9 +918,10 @@ int main(int argc, char *argv[]) {
   ret = sd_bus_match_signal(pipewire_info.bus, 0, 0, 0, "org.freedesktop.portal.Session", "Closed", closed_handler, &data);
   expect(ret >= 0);
 
-  // TODO: here
-  struct spa_source *signal_source = pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGINT, signal_handler, &data);
-  expect(signal_source != 0);
+  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGINT, signal_handler, &data);
+  // expect(signal_source != 0);
+  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGHUP, signal_handler, &data);
+  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGTERM, signal_handler, &data);
 
   struct spa_source *dbus_source = pw_loop_add_io(pw_main_loop_get_loop(data.loop), sd_bus_get_fd(pipewire_info.bus), SPA_IO_IN, 0, dbus_process, &pipewire_info);
   expect(dbus_source != 0);
@@ -909,7 +939,7 @@ int main(int argc, char *argv[]) {
     spa_pod_builder_prop(&b.b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
     spa_pod_builder_push_choice(&b.b, &frames[1], SPA_CHOICE_Enum, 0);
     for (u32 i = 0; i < num_modifiers; i++) {
-      spa_pod_builder_long(&b.b, modifiers[i]);
+      spa_pod_builder_long(&b.b, (i64)modifiers[i]);
     }
     spa_pod_builder_pop(&b.b, &frames[1]);
     spa_pod_builder_add(&b.b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_BGRA), SPA_FORMAT_VIDEO_size,
@@ -927,7 +957,7 @@ int main(int argc, char *argv[]) {
     params[num_params++] =
         spa_pod_builder_add_object(&b.b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header), SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
 
-    ret = pw_stream_connect(data.stream, PW_DIRECTION_INPUT, pipewire_info.node_id, (enum pw_stream_flags)PW_STREAM_FLAG_AUTOCONNECT, params, num_params);
+    ret = pw_stream_connect(data.stream, PW_DIRECTION_INPUT, PW_ID_ANY, (enum pw_stream_flags)PW_STREAM_FLAG_AUTOCONNECT, params, num_params);
     expect(ret == 0);
     spa_pod_dynamic_builder_clean(&b);
   }
