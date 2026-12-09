@@ -1,0 +1,22 @@
+CompileFlags:
+  Add:
+    - -std=c23
+    - -Wall
+    - -Wextra
+    - -Wpedantic
+    - -Wshadow
+    - -Wenum-conversion
+    - -Wassign-enum
+    - -Wsign-conversion
+    - -Wconversion
+    - -I/usr/include/pipewire-0.3
+    - -I/usr/include/spa-0.2
+    - -D_REENTRANT
+    - -Wno-gnu-zero-variadic-macro-arguments
+    - -Wno-gnu-statement-expression-from-macro-expansion
+    - -Wno-c2y-extensions
+---
+If:
+  PathMatch: .*\.h
+CompileFlags:
+  Add: [-x, c-header]
