@@ -1,5 +1,7 @@
 ffmpeg
 pipewire
+kwin
+obs-studio
 instant-replay
 *.mkv
 *.txt
