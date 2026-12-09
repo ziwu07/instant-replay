@@ -364,13 +364,13 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
   return 0;
 }
 
-struct PipeWireInfo {
+struct PipeWireVideoData {
   sd_bus *bus;
   u64 pipewire_serial;
   i32 fd;
 };
 
-internal void screen_cast_portal(struct PipeWireInfo *info) {
+internal void screen_cast_portal(struct PipeWireVideoData *info) {
   i32 ret;
 
   ret = sd_bus_default_user(&info->bus);
@@ -411,7 +411,7 @@ internal void screen_cast_portal(struct PipeWireInfo *info) {
 
 internal void dbus_process(void *userdata, i32 fd, u32 mask) {
   (void)fd, (void)mask;
-  struct PipeWireInfo *info = (struct PipeWireInfo *)userdata;
+  struct PipeWireVideoData *info = (struct PipeWireVideoData *)userdata;
   while (sd_bus_process(info->bus, 0) != 0) {
   }
 }
@@ -873,7 +873,7 @@ internal i32 closed_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret
 int main(int argc, char *argv[]) {
   (void)argc, (void)argv;
   setvbuf(stdout, NULL, _IONBF, 0);
-  struct PipeWireInfo pipewire_info = {.bus = 0};
+  struct PipeWireVideoData pipewire_info = {.bus = 0};
   screen_cast_portal(&pipewire_info);
 
   struct Data data = {0};
