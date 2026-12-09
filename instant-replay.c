@@ -63,24 +63,39 @@ struct FFmpegData {
   AVFilterContext *buffersink_ctx;
 };
 
-struct Data {
-  struct FFmpegData ffmpeg_data;
+struct PipeWireVideoData {
+  sd_bus *bus;
+  u64 pipewire_serial;
+  i32 fd;
+  u32 format_negotiated;
   struct pw_core *core;
-  struct pw_main_loop *loop;
   struct pw_registry *registry;
   struct pw_stream *stream;
+  struct pw_context *context;
   struct spa_hook stream_listener;
   struct spa_hook core_listener;
   struct spa_video_info format;
   u32 width;
   u32 height;
+};
+
+struct PipeWireAudioData {
+  struct pw_core *core;
+  struct pw_registry *registry;
+  struct pw_stream *stream;
+  i32 fd;
+};
+
+struct Data {
+  struct FFmpegData ffmpeg_data;
+  struct PipeWireVideoData pipewire_video;
+  struct PipeWireAudioData pipewire_audio;
+  struct pw_main_loop *loop;
   u64 modifier;
   enum AVPixelFormat capture_format;
   enum AVColorSpace color_space;
   enum AVColorRange color_range;
   i64 first;
-  i64 last;
-  u32 format_negotiated;
   u32 failed;
   u32 printed_buffer;
   struct pw_buffer *pending_buffers[8];
@@ -365,12 +380,6 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
   return 0;
 }
 
-struct PipeWireVideoData {
-  sd_bus *bus;
-  u64 pipewire_serial;
-  i32 fd;
-};
-
 internal void screen_cast_portal(struct PipeWireVideoData *info) {
   i32 ret;
 
@@ -455,7 +464,7 @@ internal void pending_queue_one(struct Data *d) {
   }
   struct pw_buffer *b = d->pending_buffers[d->pending_head];
   d->pending_head = (d->pending_head + 1) % SPA_N_ELEMENTS(d->pending_buffers);
-  pw_stream_queue_buffer(d->stream, b);
+  pw_stream_queue_buffer(d->pipewire_video.stream, b);
 }
 
 internal void pending_queue_all(struct Data *d) {
@@ -608,13 +617,8 @@ internal void test_save_mkv(struct FFmpegData *data) {
 
   ret = avcodec_parameters_from_context(data->out_stream->codecpar, data->avctx);
   expect(ret >= 0);
-  if (data->out_stream->codecpar->codec_tag) {
-    puts("data->out_stream->codecpar->codec_tag");
-  }
+
   data->out_stream->codecpar->codec_tag = 0;
-  if (data->out_stream->time_base.num != data->avctx->time_base.num || data->out_stream->time_base.den != data->avctx->time_base.den) {
-    puts("data->out_stream->time_base = data->avctx->time_base");
-  }
   data->out_stream->time_base = data->avctx->time_base;
 
   if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
@@ -657,78 +661,78 @@ internal void on_param_changed(void *userdata, u32 id, const struct spa_pod *par
     return;
   }
 
-  i32 ret = spa_format_parse(param, &d->format.media_type, &d->format.media_subtype);
+  i32 ret = spa_format_parse(param, &d->pipewire_video.format.media_type, &d->pipewire_video.format.media_subtype);
   if (ret < 0) {
     return;
   }
 
-  if (d->format.media_type != SPA_MEDIA_TYPE_video || d->format.media_subtype != SPA_MEDIA_SUBTYPE_raw) {
+  if (d->pipewire_video.format.media_type != SPA_MEDIA_TYPE_video || d->pipewire_video.format.media_subtype != SPA_MEDIA_SUBTYPE_raw) {
     return;
   }
 
-  ret = spa_format_video_raw_parse(param, &d->format.info.raw);
+  ret = spa_format_video_raw_parse(param, &d->pipewire_video.format.info.raw);
   if (ret < 0) {
     return;
   }
 
   printf("got video format:\n");
-  printf("  format: %d (%s)\n", d->format.info.raw.format, spa_debug_type_find_name(spa_type_video_format, d->format.info.raw.format));
-  printf("  size: %dx%d\n", d->format.info.raw.size.width, d->format.info.raw.size.height);
-  printf("  framerate: %d/%d\n", d->format.info.raw.framerate.num, d->format.info.raw.framerate.denom);
-  printf("  modifier: 0x%lx\n", (unsigned long)d->format.info.raw.modifier);
+  printf("  format: %d (%s)\n", d->pipewire_video.format.info.raw.format, spa_debug_type_find_name(spa_type_video_format, d->pipewire_video.format.info.raw.format));
+  printf("  size: %dx%d\n", d->pipewire_video.format.info.raw.size.width, d->pipewire_video.format.info.raw.size.height);
+  printf("  framerate: %d/%d\n", d->pipewire_video.format.info.raw.framerate.num, d->pipewire_video.format.info.raw.framerate.denom);
+  printf("  modifier: 0x%lx\n", (u64)d->pipewire_video.format.info.raw.modifier);
 
   if (spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier) == 0) {
     fail_stream(d, "no DRM modifier negotiated: compositor only offered CPU memory; refusing to fall back");
     return;
   }
-  if ((d->format.info.raw.flags & SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED) != 0) {
+  if ((d->pipewire_video.format.info.raw.flags & SPA_VIDEO_FLAG_MODIFIER_FIXATION_REQUIRED) != 0) {
     // The producer announces the modifier list first and fixates it in a
     // second param_changed after it has test-allocated a buffer.
     puts("waiting for fixated DRM modifier");
     return;
   }
-  if (d->format.info.raw.modifier == DRM_FORMAT_MOD_INVALID) {
+  if (d->pipewire_video.format.info.raw.modifier == DRM_FORMAT_MOD_INVALID) {
     fail_stream(d, "DRM modifier is invalid");
     return;
   }
 
   enum AVPixelFormat capture_format;
-  switch (d->format.info.raw.format) {
+  switch (d->pipewire_video.format.info.raw.format) {
   case SPA_VIDEO_FORMAT_BGRA:
     capture_format = AV_PIX_FMT_BGRA;
     break;
   default:
-    fprintf(stderr, "ERROR: unsupported DMABUF format %s, expected BGRA\n", spa_debug_type_find_name(spa_type_video_format, d->format.info.raw.format));
+    fprintf(stderr, "ERROR: unsupported DMABUF format %s, expected BGRA\n", spa_debug_type_find_name(spa_type_video_format, d->pipewire_video.format.info.raw.format));
     fail_stream(d, "unsupported DMABUF pixel format");
     return;
   }
 
-  u32 width = d->format.info.raw.size.width;
-  u32 height = d->format.info.raw.size.height;
-  u64 modifier = d->format.info.raw.modifier;
+  u32 width = d->pipewire_video.format.info.raw.size.width;
+  u32 height = d->pipewire_video.format.info.raw.size.height;
+  u64 modifier = d->pipewire_video.format.info.raw.modifier;
 
-  if (d->format_negotiated) {
-    if (width != d->width || height != d->height || modifier != d->modifier || capture_format != d->capture_format) {
+  if (d->pipewire_video.format_negotiated) {
+    if (width != d->pipewire_video.width || height != d->pipewire_video.height || modifier != d->modifier || capture_format != d->capture_format) {
       fail_stream(d, "stream format changed after startup");
     }
     return;
   }
 
-  d->width = width;
-  d->height = height;
+  d->pipewire_video.width = width;
+  d->pipewire_video.height = height;
   d->modifier = modifier;
   d->capture_format = capture_format;
-  d->color_space = color_space_from_spa(d->format.info.raw.color_matrix);
-  d->color_range = color_range_from_spa(d->format.info.raw.color_range);
+  d->color_space = color_space_from_spa(d->pipewire_video.format.info.raw.color_matrix);
+  d->color_range = color_range_from_spa(d->pipewire_video.format.info.raw.color_range);
 
   u8 buffer[256];
   struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
   const struct spa_pod *params[1];
   params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf));
-  ret = pw_stream_update_params(d->stream, params, 1);
+  ret = pw_stream_update_params(d->pipewire_video.stream, params, 1);
   expect(ret == 0, "pw_stream_update_params");
 
-  d->format_negotiated = 1;
+  d->pipewire_video.format_negotiated = 1;
   puts("format fixated, requesting DMABUF buffers");
   pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
 }
@@ -738,14 +742,14 @@ internal void on_process(void *userdata) {
   struct pw_buffer *b;
   struct spa_buffer *buf;
 
-  b = pw_stream_dequeue_buffer(d->stream);
+  b = pw_stream_dequeue_buffer(d->pipewire_video.stream);
   if (unlikely(b == 0)) {
     pw_log_warn("out of buffers: %m");
     return;
   }
 
   if (unlikely(d->ffmpeg_data.avctx == 0)) {
-    pw_stream_queue_buffer(d->stream, b);
+    pw_stream_queue_buffer(d->pipewire_video.stream, b);
     return;
   }
 
@@ -754,7 +758,7 @@ internal void on_process(void *userdata) {
   struct spa_meta_header *h = spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*h));
   if (unlikely(h == 0)) {
     fail_stream(d, "buffer is missing SPA_META_Header");
-    pw_stream_queue_buffer(d->stream, b);
+    pw_stream_queue_buffer(d->pipewire_video.stream, b);
     return;
   }
 
@@ -772,7 +776,7 @@ internal void on_process(void *userdata) {
   }
   if (unlikely(planes != 1)) {
     fail_stream(d, "unexpected DMABUF plane count for BGRA/BGRx");
-    pw_stream_queue_buffer(d->stream, b);
+    pw_stream_queue_buffer(d->pipewire_video.stream, b);
     return;
   }
 
@@ -792,7 +796,7 @@ internal void on_process(void *userdata) {
     struct spa_data *sd = &buf->datas[i];
     off_t object_size = lseek((i32)sd->fd, 0, SEEK_END);
     if (object_size < 0) {
-      object_size = (off_t)sd->chunk->stride * (off_t)d->height;
+      object_size = (off_t)sd->chunk->stride * (off_t)d->pipewire_video.height;
     }
     ff->drm_desc.objects[i].fd = (i32)sd->fd;
     ff->drm_desc.objects[i].size = (size_t)object_size;
@@ -804,8 +808,8 @@ internal void on_process(void *userdata) {
 
   av_frame_unref(ff->drm_frame);
   ff->drm_frame->format = AV_PIX_FMT_DRM_PRIME;
-  ff->drm_frame->width = (i32)d->width;
-  ff->drm_frame->height = (i32)d->height;
+  ff->drm_frame->width = (i32)d->pipewire_video.width;
+  ff->drm_frame->height = (i32)d->pipewire_video.height;
   ff->drm_frame->pts = pts;
   ff->drm_frame->colorspace = d->color_space;
   ff->drm_frame->color_range = d->color_range;
@@ -820,7 +824,7 @@ internal void on_process(void *userdata) {
   av_frame_unref(ff->drm_frame);
   if (unlikely(ret < 0)) {
     fprintf(stderr, "ERROR: av_buffersrc_add_frame_flags: %s\n", av_err2str(ret));
-    pw_stream_queue_buffer(d->stream, b);
+    pw_stream_queue_buffer(d->pipewire_video.stream, b);
     return;
   }
   pending_push(d, b);
@@ -858,12 +862,6 @@ internal const struct pw_stream_events stream_events = {
     .process = on_process,
 };
 
-internal void signal_handler(void *userdata, i32 signal) {
-  (void)signal;
-  struct Data *d = (struct Data *)userdata;
-  pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
-}
-
 internal i32 closed_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
   (void)m, (void)ret_error;
   struct Data *d = (struct Data *)userdata;
@@ -871,68 +869,52 @@ internal i32 closed_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret
   return 0;
 }
 
-int main(int argc, char *argv[]) {
-  (void)argc, (void)argv;
-  setvbuf(stdout, NULL, _IONBF, 0);
-  struct PipeWireVideoData pipewire_info = {.bus = 0};
-  screen_cast_portal(&pipewire_info);
+internal void setup_pipewire_video(struct Data *data) {
+  i32 ret;
+  screen_cast_portal(&data->pipewire_video);
 
-  struct Data data = {0};
   // 6945795ns->s for my primary monitor
   // TODO: get this number dynamically from pipewire
-  data.ffmpeg_data.time_base = (AVRational){.num = 1'389'159, .den = 200'000'000};
-  data.first = -1;
-  i32 ret;
+  data->ffmpeg_data.time_base = (AVRational){.num = 1'389'159, .den = 200'000'000};
+  data->first = -1;
 
-  pw_init(&argc, &argv);
-
-  init_vulkan_device(&data.ffmpeg_data);
+  init_vulkan_device(&data->ffmpeg_data);
   const VkFormat *vk_formats = av_vkfmt_from_pixfmt(AV_PIX_FMT_BGRA);
   expect(vk_formats != 0 && vk_formats[0] != VK_FORMAT_UNDEFINED, "av_vkfmt_from_pixfmt(BGRA)");
   u64 *modifiers = 0;
-  u32 num_modifiers = vulkan_drm_modifiers(data.ffmpeg_data.device_ref, vk_formats[0], &modifiers);
-  if (num_modifiers == 0) {
-    av_buffer_unref(&data.ffmpeg_data.device_ref);
-    return 1;
-  }
+  u32 num_modifiers = vulkan_drm_modifiers(data->ffmpeg_data.device_ref, vk_formats[0], &modifiers);
+  expect(num_modifiers != 0);
 
-  data.loop = pw_main_loop_new(0);
-  expect(data.loop != 0);
   struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Screen", NULL);
   expect(props != 0);
   // Version 6 targets the stream by its never-reused object serial instead of
   // the deprecated, reusable node ID.
-  ret = pw_properties_setf(props, PW_KEY_TARGET_OBJECT, "%lu", pipewire_info.pipewire_serial);
+  ret = pw_properties_setf(props, PW_KEY_TARGET_OBJECT, "%lu", data->pipewire_video.pipewire_serial);
   expect(ret >= 0, "pw_properties_setf(PW_KEY_TARGET_OBJECT)");
-  struct pw_context *context = pw_context_new(pw_main_loop_get_loop(data.loop), 0, 0);
-  expect(context != 0);
-  data.core = pw_context_connect_fd(context, pipewire_info.fd, 0, 0);
-  expect(data.core != 0);
+  data->pipewire_video.context = pw_context_new(pw_main_loop_get_loop(data->loop), 0, 0);
+  expect(data->pipewire_video.context != 0);
+  data->pipewire_video.core = pw_context_connect_fd(data->pipewire_video.context, data->pipewire_video.fd, 0, 0);
+  expect(data->pipewire_video.core != 0);
 
-  ret = pw_core_add_listener(data.core, &data.core_listener, &core_events, &data);
+  ret = pw_core_add_listener(data->pipewire_video.core, &data->pipewire_video.core_listener, &core_events, data);
 
   // xdg-desktop-portal leaves a registry on the connection it hands over via
   // OpenPipeWireRemote (id 2 in the client id space), and its global events can
   // still be in flight. Allocate our own registry for that id before creating
   // the stream so those events are parsed as registry events instead of being
   // misdelivered to the stream's ClientNode proxy, which also gets id 2.
-  data.registry = pw_core_get_registry(data.core, PW_VERSION_REGISTRY, 0);
-  expect(data.registry != 0, "pw_core_get_registry");
+  data->pipewire_video.registry = pw_core_get_registry(data->pipewire_video.core, PW_VERSION_REGISTRY, 0);
+  expect(data->pipewire_video.registry != 0, "pw_core_get_registry");
 
   // TODO: name
-  data.stream = pw_stream_new(data.core, "screen-capture", props);
-  expect(data.stream != 0);
-  pw_stream_add_listener(data.stream, &data.stream_listener, &stream_events, &data);
+  data->pipewire_video.stream = pw_stream_new(data->pipewire_video.core, "screen-capture", props);
+  expect(data->pipewire_video.stream != 0);
+  pw_stream_add_listener(data->pipewire_video.stream, &data->pipewire_video.stream_listener, &stream_events, data);
 
-  ret = sd_bus_match_signal(pipewire_info.bus, 0, 0, 0, "org.freedesktop.portal.Session", "Closed", closed_handler, &data);
+  ret = sd_bus_match_signal(data->pipewire_video.bus, 0, 0, 0, "org.freedesktop.portal.Session", "Closed", closed_handler, data);
   expect(ret >= 0);
 
-  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGINT, signal_handler, &data);
-  // expect(signal_source != 0);
-  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGHUP, signal_handler, &data);
-  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGTERM, signal_handler, &data);
-
-  struct spa_source *dbus_source = pw_loop_add_io(pw_main_loop_get_loop(data.loop), sd_bus_get_fd(pipewire_info.bus), SPA_IO_IN, 0, dbus_process, &pipewire_info);
+  struct spa_source *dbus_source = pw_loop_add_io(pw_main_loop_get_loop(data->loop), sd_bus_get_fd(data->pipewire_video.bus), SPA_IO_IN, 0, dbus_process, &data->pipewire_video);
   expect(dbus_source != 0);
 
   {
@@ -966,12 +948,37 @@ int main(int argc, char *argv[]) {
     params[num_params++] =
         spa_pod_builder_add_object(&b.b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header), SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
 
-    ret = pw_stream_connect(data.stream, PW_DIRECTION_INPUT, PW_ID_ANY, (enum pw_stream_flags)PW_STREAM_FLAG_AUTOCONNECT, params, num_params);
+    ret = pw_stream_connect(data->pipewire_video.stream, PW_DIRECTION_INPUT, PW_ID_ANY, (enum pw_stream_flags)PW_STREAM_FLAG_AUTOCONNECT, params, num_params);
     expect(ret == 0);
     spa_pod_dynamic_builder_clean(&b);
   }
   free(modifiers);
   modifiers = 0;
+}
+
+internal void signal_handler(void *userdata, i32 signal) {
+  (void)signal;
+  struct Data *d = (struct Data *)userdata;
+  pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
+}
+
+int main(int argc, char *argv[]) {
+  (void)argc, (void)argv;
+  i32 ret;
+  // setvbuf(stdout, NULL, _IONBF, 0);
+
+  struct Data data = {0};
+
+  pw_init(&argc, &argv);
+
+  data.loop = pw_main_loop_new(0);
+  expect(data.loop != 0);
+
+  setup_pipewire_video(&data);
+
+  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGINT, signal_handler, &data);
+  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGHUP, signal_handler, &data);
+  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGTERM, signal_handler, &data);
 
   // TODO: ways to close: signals, wayland close, org.freedesktop.portal.Session::Closed,
   // org.freedesktop.portal.Session.Close
@@ -980,7 +987,7 @@ int main(int argc, char *argv[]) {
     goto cleanup;
   }
 
-  init_ffmpeg(&data.ffmpeg_data, data.width, data.height, data.capture_format, data.color_space, data.color_range);
+  init_ffmpeg(&data.ffmpeg_data, data.pipewire_video.width, data.pipewire_video.height, data.capture_format, data.color_space, data.color_range);
   test_save_mkv(&data.ffmpeg_data);
   pw_main_loop_run(data.loop);
 
@@ -1019,15 +1026,15 @@ cleanup:
   av_buffer_unref(&data.ffmpeg_data.device_ref);
 
   pending_queue_all(&data);
-  pw_stream_destroy(data.stream);
-  pw_proxy_destroy((struct pw_proxy *)data.registry);
+  pw_stream_destroy(data.pipewire_video.stream);
+  pw_proxy_destroy((struct pw_proxy *)data.pipewire_video.registry);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), dbus_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), wl_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), signal_source);
-  pw_core_disconnect(data.core);
-  pw_context_destroy(context);
+  pw_core_disconnect(data.pipewire_video.core);
+  pw_context_destroy(data.pipewire_video.context);
   pw_main_loop_destroy(data.loop);
 
-  sd_bus_flush_close_unref(pipewire_info.bus);
+  sd_bus_flush_close_unref(data.pipewire_video.bus);
   return data.failed != 0 ? 1 : 0;
 }
