@@ -2,6 +2,9 @@
 #define _POSIX_C_SOURCE 202405L
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +17,7 @@
 #include <pipewire/core.h>
 #include <pipewire/pipewire.h>
 #include <pipewire/stream.h>
+#include <pipewire/thread-loop.h>
 
 #include <spa/debug/types.h>
 #include <spa/param/audio/format-utils.h>
@@ -49,7 +53,21 @@
 #define CAPTURE_STARTED_TOKEN "capture_token"
 #define PATH_MAX_LENGTH 128
 
-#define TARGET_NODE "XONAR SOUND CARD Analog Stereo"
+// target.object matches node.name or object.path, not node.description.
+// Descriptions: "XONAR SOUND CARD Analog Stereo" / "Easy Effects Source".
+#define TARGET_OUTPUT_NODE "alsa_output.usb-ASUSTeK_XONAR_SOUND_CARD-00.analog-stereo"
+#define TARGET_INPUT_NODE "easyeffects_source"
+#define TARGET_INPUT_NODE_VOLUME 30.0f
+
+#define AUDIO_CHANNELS 2
+#define AUDIO_SAMPLE_RATE 48000
+#define AUDIO_FRAME_BYTES (AUDIO_CHANNELS * (u32)sizeof(f32))
+
+internal u64 monotonic_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (u64)ts.tv_sec * (u64)SPA_NSEC_PER_SEC + (u64)ts.tv_nsec;
+}
 
 struct FFmpegVideoData {
   AVCodecContext *avctx;
@@ -61,7 +79,6 @@ struct FFmpegVideoData {
   AVFrame *nv12_frame;
   AVDRMFrameDescriptor drm_desc;
   AVPacket *pkt;
-  AVFormatContext *ofmt_ctx;
   AVStream *out_stream;
   AVFilterGraph *filter_graph;
   AVFilterContext *buffersrc_ctx;
@@ -73,7 +90,7 @@ struct PipeWireVideoData {
   sd_bus *bus;
   u64 pipewire_serial;
   i32 fd;
-  u32 format_negotiated;
+  _Atomic u32 format_negotiated;
   struct pw_core *core;
   struct pw_registry *registry;
   struct pw_stream *stream;
@@ -89,36 +106,87 @@ struct FFmpegAudioData {
   AVCodecContext *avctx;
   AVFrame *frame;
   AVPacket *pkt;
-  AVFormatContext *ofmt_ctx;
   AVStream *out_stream;
+  // Interleaved F32 samples. For the stems this is the captured source FIFO;
+  // for the mixed track it holds post-limiter samples. PipeWire hands out
+  // arbitrary chunk sizes and the limiter emits arbitrary frame sizes, so both
+  // have to be reframed into exact Opus frames.
+  f32 *fifo;
+  u32 fifo_capacity;
+  u32 fifo_start;
+  u32 fifo_length;
+  i64 pts_base;
+  u64 samples_sent;
+  u32 started;
+};
+
+struct AudioLimiter {
+  AVFilterGraph *graph;
+  AVFilterContext *buffersrc_ctx;
+  AVFilterContext *buffersink_ctx;
+  AVFrame *in_frame;
+  AVFrame *out_frame;
+  u64 samples_in;
 };
 
 struct PipeWireAudioData {
+  struct pw_stream *stream;
+  struct spa_hook stream_listener;
+  enum spa_audio_format format;
+  _Atomic u32 rate;
+};
+
+struct PipeWireAudioCore {
+  struct pw_thread_loop *thread_loop;
+  struct pw_context *context;
   struct pw_core *core;
   struct pw_registry *registry;
-  struct pw_stream *stream;
-  struct pw_context *context;
-  enum spa_audio_format format;
-  u32 rate;
+  struct spa_hook core_listener;
+};
+
+struct Data;
+
+struct AudioSource {
+  struct Data *d;
+  struct PipeWireAudioData pw;
+  struct FFmpegAudioData *stem;
+  const c8 *name;
+  _Atomic i64 first_ns;
+  u64 pending_drop;
+  _Atomic u64 last_delivery_ns;
+  u32 seen;
+  u32 aligned;
 };
 
 struct Data {
   struct FFmpegVideoData ffmpeg_video;
-  struct FFmpegAudioData ffmpeg_audio;
+  struct FFmpegAudioData ffmpeg_audio_mixed;
+  struct FFmpegAudioData ffmpeg_audio_output;
+  struct FFmpegAudioData ffmpeg_audio_input;
+  struct AudioLimiter audio_limiter;
   struct PipeWireVideoData pipewire_video;
-  struct PipeWireAudioData pipewire_audio;
+  struct PipeWireAudioCore audio_core;
+  struct AudioSource audio_output;
+  struct AudioSource audio_input;
   struct pw_main_loop *loop;
+  struct spa_source *watchdog;
+  pthread_mutex_t mux_mutex;
+  AVFormatContext *ofmt_ctx;
   u64 modifier;
   enum AVPixelFormat capture_format;
   enum AVColorSpace color_space;
   enum AVColorRange color_range;
-  i64 first;
-  u32 failed;
+  _Atomic i64 video_first_ns;
+  _Atomic i64 start_ns;
+  _Atomic u64 watchdog_start_ns;
+  _Atomic u32 negotiation_done;
+  _Atomic u32 audio_active;
+  _Atomic u32 failed;
+  u32 audio_thread_loop_running;
   u32 printed_buffer;
   struct pw_buffer *pending_buffers[8];
   u32 pending_head;
   u32 pending_tail;
-  u32 init;
 };
 
 internal u32 has_vk_extension(const c8 *const *extensions, i32 count, const c8 *name) {
@@ -300,7 +368,10 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
   i32 ret;
   u32 response;
   ret = sd_bus_message_read_basic(m, 'u', &response);
-  expect(response == 0);
+  if (response != 0) {
+    // TODO: gracefuly cancel
+    exit(1);
+  }
   const c8 *path = sd_bus_message_get_path(m);
   const c8 *path_end = str_end(path);
   if (streq_reverse(path_end, str_end(CREATE_SESSION_TOKEN), sizeof(CREATE_SESSION_TOKEN) - 1)) {
@@ -572,7 +643,7 @@ internal void init_ffmpeg_video(struct FFmpegVideoData *data, u32 width, u32 hei
   data->avctx->height = (i32)height;
   data->avctx->time_base = data->time_base;
   data->avctx->pix_fmt = AV_PIX_FMT_VULKAN;
-  data->avctx->bit_rate = 4'000'000;
+  data->avctx->bit_rate = 10'000'000;
   data->avctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
   data->frames_ref = av_hwframe_ctx_alloc(data->device_ref);
@@ -625,98 +696,460 @@ internal void init_ffmpeg_video(struct FFmpegVideoData *data, u32 width, u32 hei
   init_filter_graph(data, width, height, color_space, color_range);
 }
 
-internal void test_save_mkv(struct FFmpegVideoData *data) {
-  i32 ret = avformat_alloc_output_context2(&data->ofmt_ctx, 0, 0, "output.mkv");
+// Both streams share one muxer so timestamps are interleaved and A/V stays in a
+// single output.mkv. Codec time bases feed the muxer directly; it rescales to
+// the container time base.
+internal void write_packet(struct Data *d, AVCodecContext *avctx, AVStream *out_stream, AVPacket *pkt) {
+  av_packet_rescale_ts(pkt, avctx->time_base, out_stream->time_base);
+
+  pkt->stream_index = out_stream->index;
+
+  pthread_mutex_lock(&d->mux_mutex);
+  i32 ret = av_interleaved_write_frame(d->ofmt_ctx, pkt);
+  pthread_mutex_unlock(&d->mux_mutex);
+  if (unlikely(ret < 0)) {
+    fprintf(stderr, "ERROR: av_interleaved_write_frame: %s (pts=%ld dts=%ld duration=%ld flags=0x%x size=%d)\n", av_err2str(ret), (long)pkt->pts, (long)pkt->dts, (long)pkt->duration, pkt->flags,
+            pkt->size);
+  }
   expect(ret >= 0);
-  expect(data->ofmt_ctx);
 
-  data->out_stream = avformat_new_stream(data->ofmt_ctx, 0);
-  expect(data->out_stream);
+  av_packet_unref(pkt);
+}
 
-  ret = avcodec_parameters_from_context(data->out_stream->codecpar, data->avctx);
+internal void add_output_stream(struct Data *d, AVCodecContext *avctx, AVStream **out_stream, const c8 *title, u32 is_default) {
+  AVStream *st = avformat_new_stream(d->ofmt_ctx, 0);
+  expect(st != 0);
+
+  i32 ret = avcodec_parameters_from_context(st->codecpar, avctx);
   expect(ret >= 0);
 
-  data->out_stream->codecpar->codec_tag = 0;
-  data->out_stream->time_base = data->avctx->time_base;
+  st->codecpar->codec_tag = 0;
+  st->time_base = avctx->time_base;
 
-  if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
-    ret = avio_open(&data->ofmt_ctx->pb, "output.mkv", AVIO_FLAG_WRITE);
+  if (title != 0) {
+    av_dict_set(&st->metadata, "title", title, 0);
+  }
+  if (is_default) {
+    st->disposition = AV_DISPOSITION_DEFAULT;
+  }
+
+  *out_stream = st;
+}
+
+internal void init_output(struct Data *d) {
+  i32 ret = avformat_alloc_output_context2(&d->ofmt_ctx, 0, 0, "output.mkv");
+  expect(ret >= 0);
+  expect(d->ofmt_ctx);
+
+  add_output_stream(d, d->ffmpeg_video.avctx, &d->ffmpeg_video.out_stream, 0, 0);
+  add_output_stream(d, d->ffmpeg_audio_mixed.avctx, &d->ffmpeg_audio_mixed.out_stream, "Mixed", 1);
+  add_output_stream(d, d->ffmpeg_audio_output.avctx, &d->ffmpeg_audio_output.out_stream, "Output", 0);
+  add_output_stream(d, d->ffmpeg_audio_input.avctx, &d->ffmpeg_audio_input.out_stream, "Input", 0);
+
+  if (!(d->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
+    ret = avio_open(&d->ofmt_ctx->pb, "output.mkv", AVIO_FLAG_WRITE);
     expect(ret >= 0);
   }
 
-  ret = avformat_write_header(data->ofmt_ctx, 0);
+  ret = avformat_write_header(d->ofmt_ctx, 0);
   expect(ret >= 0);
 }
 
-internal void test_save_mkv_pkt(struct FFmpegVideoData *data) {
-  av_packet_rescale_ts(data->pkt, data->avctx->time_base, data->out_stream->time_base);
-
-  data->pkt->stream_index = data->out_stream->index;
-
-  i32 ret = av_interleaved_write_frame(data->ofmt_ctx, data->pkt);
-  if (unlikely(ret < 0)) {
-    fprintf(stderr, "ERROR: av_interleaved_write_frame: %s (pts=%ld dts=%ld duration=%ld flags=0x%x size=%d)\n", av_err2str(ret), (long)data->pkt->pts, (long)data->pkt->dts, (long)data->pkt->duration,
-            data->pkt->flags, data->pkt->size);
+internal void finish_output(struct Data *d) {
+  if (d->ofmt_ctx == 0) {
+    return;
   }
-  expect(ret >= 0);
 
-  av_packet_unref(data->pkt);
+  av_write_trailer(d->ofmt_ctx);
+  if (!(d->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
+    avio_closep(&d->ofmt_ctx->pb);
+  }
+
+  avformat_free_context(d->ofmt_ctx);
+  d->ofmt_ctx = 0;
 }
 
-internal void test_save_mkv_done(struct FFmpegVideoData *data) {
-  av_write_trailer(data->ofmt_ctx);
-  if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
-    avio_closep(&data->ofmt_ctx->pb);
-  }
-
-  avformat_free_context(data->ofmt_ctx);
+internal void write_video_packet(struct Data *d) {
+  struct FFmpegVideoData *ff = &d->ffmpeg_video;
+  write_packet(d, ff->avctx, ff->out_stream, ff->pkt);
 }
 
-internal void test_save_opus(struct FFmpegAudioData *data) {
-  i32 ret = avformat_alloc_output_context2(&data->ofmt_ctx, 0, 0, "output.opus");
-  expect(ret >= 0);
-  expect(data->ofmt_ctx);
-
-  data->out_stream = avformat_new_stream(data->ofmt_ctx, 0);
-  expect(data->out_stream);
-
-  ret = avcodec_parameters_from_context(data->out_stream->codecpar, data->avctx);
-  expect(ret >= 0);
-
-  data->out_stream->codecpar->codec_tag = 0;
-  data->out_stream->time_base = data->avctx->time_base;
-
-  if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
-    ret = avio_open(&data->ofmt_ctx->pb, "output.opus", AVIO_FLAG_WRITE);
-    expect(ret >= 0);
-  }
-
-  ret = avformat_write_header(data->ofmt_ctx, 0);
-  expect(ret >= 0);
+internal void write_audio_packet(struct Data *d, struct FFmpegAudioData *ff) {
+  write_packet(d, ff->avctx, ff->out_stream, ff->pkt);
 }
 
-internal void test_save_opus_pkt(struct FFmpegAudioData *data) {
-  av_packet_rescale_ts(data->pkt, data->avctx->time_base, data->out_stream->time_base);
-
-  data->pkt->stream_index = data->out_stream->index;
-
-  i32 ret = av_interleaved_write_frame(data->ofmt_ctx, data->pkt);
-  if (unlikely(ret < 0)) {
-    fprintf(stderr, "ERROR: av_interleaved_write_frame: %s (pts=%ld dts=%ld duration=%ld flags=0x%x size=%d)\n", av_err2str(ret), (long)data->pkt->pts, (long)data->pkt->dts, (long)data->pkt->duration,
-            data->pkt->flags, data->pkt->size);
+internal void drain_audio_packets(struct Data *d, struct FFmpegAudioData *ff) {
+  while (1) {
+    i32 ret = avcodec_receive_packet(ff->avctx, ff->pkt);
+    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+      return;
+    }
+    expect(ret == 0, "avcodec_receive_packet");
+    write_audio_packet(d, ff);
   }
-  expect(ret >= 0);
-
-  av_packet_unref(data->pkt);
 }
 
-internal void test_save_opus_done(struct FFmpegAudioData *data) {
-  av_write_trailer(data->ofmt_ctx);
-  if (!(data->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
-    avio_closep(&data->ofmt_ctx->pb);
+internal void send_audio_frame(struct Data *d, struct FFmpegAudioData *ff, AVFrame *frame) {
+  i32 ret;
+  while ((ret = avcodec_send_frame(ff->avctx, frame)) == AVERROR(EAGAIN)) {
+    drain_audio_packets(d, ff);
+  }
+  expect(ret == 0, "avcodec_send_frame");
+  drain_audio_packets(d, ff);
+}
+
+// Keep enough room for one PipeWire chunk plus the sub-frame remainder left by
+// the encoder. Grows only if the quantum is unexpectedly large.
+internal void audio_fifo_reserve(struct FFmpegAudioData *ff, u32 n_frames) {
+  if (ff->fifo_start + ff->fifo_length + n_frames <= ff->fifo_capacity) {
+    return;
   }
 
-  avformat_free_context(data->ofmt_ctx);
+  if (ff->fifo_start != 0) {
+    if (ff->fifo_length != 0) {
+      memmove(ff->fifo, ff->fifo + (size_t)ff->fifo_start * AUDIO_CHANNELS, (size_t)ff->fifo_length * AUDIO_FRAME_BYTES);
+    }
+    ff->fifo_start = 0;
+    if (ff->fifo_length + n_frames <= ff->fifo_capacity) {
+      return;
+    }
+  }
+
+  u32 capacity = ff->fifo_capacity != 0 ? ff->fifo_capacity : 2048;
+  while (capacity < ff->fifo_length + n_frames) {
+    capacity <<= 1;
+  }
+
+  ff->fifo = realloc(ff->fifo, (size_t)capacity * AUDIO_FRAME_BYTES);
+  expect(ff->fifo != 0, "realloc(audio fifo)");
+  ff->fifo_capacity = capacity;
+}
+
+internal void audio_fifo_append(struct FFmpegAudioData *ff, const f32 *samples, u32 n_frames) {
+  audio_fifo_reserve(ff, n_frames);
+  memcpy(ff->fifo + (size_t)(ff->fifo_start + ff->fifo_length) * AUDIO_CHANNELS, samples, (size_t)n_frames * AUDIO_FRAME_BYTES);
+  ff->fifo_length += n_frames;
+}
+
+// Encode exactly one frame from the front of the FIFO without consuming it, so
+// the same samples can also feed the mix.
+internal void audio_send_front_frame(struct Data *d, struct FFmpegAudioData *ff) {
+  i32 frame_size = ff->avctx->frame_size;
+  i32 ret = av_frame_make_writable(ff->frame);
+  expect(ret == 0, "av_frame_make_writable");
+
+  memcpy(ff->frame->data[0], ff->fifo + (size_t)ff->fifo_start * AUDIO_CHANNELS, (size_t)frame_size * AUDIO_FRAME_BYTES);
+  ff->frame->nb_samples = frame_size;
+  ff->frame->pts = ff->pts_base + (i64)ff->samples_sent;
+  send_audio_frame(d, ff, ff->frame);
+  ff->samples_sent += (u32)frame_size;
+}
+
+internal void encode_audio_from_fifo(struct Data *d, struct FFmpegAudioData *ff) {
+  i32 frame_size = ff->avctx->frame_size;
+  expect(frame_size > 0, "opus frame_size");
+
+  while (ff->fifo_length >= (u32)frame_size) {
+    audio_send_front_frame(d, ff);
+    ff->fifo_start += (u32)frame_size;
+    ff->fifo_length -= (u32)frame_size;
+  }
+}
+
+internal void flush_audio(struct Data *d, struct FFmpegAudioData *ff) {
+  if (ff->avctx == 0) {
+    return;
+  }
+
+  i32 frame_size = ff->avctx->frame_size;
+  expect(frame_size > 0, "opus frame_size");
+
+  // A source that stalled can leave whole frames buffered; don't drop them.
+  encode_audio_from_fifo(d, ff);
+
+  // libopus can end on a partial frame; it zero-pads internally and marks the
+  // padding as discard padding, so the tail is not counted as real audio.
+  if (ff->started != 0 && ff->fifo_length != 0 && ff->fifo_length < (u32)frame_size) {
+    i32 ret = av_frame_make_writable(ff->frame);
+    expect(ret >= 0, "av_frame_make_writable");
+
+    u32 n = ff->fifo_length;
+    size_t bytes = (size_t)n * AUDIO_FRAME_BYTES;
+    memcpy(ff->frame->data[0], ff->fifo + (size_t)ff->fifo_start * AUDIO_CHANNELS, bytes);
+    memset((u8 *)ff->frame->data[0] + bytes, 0, (size_t)((u32)frame_size - n) * AUDIO_FRAME_BYTES);
+    ff->frame->nb_samples = (i32)n;
+    ff->frame->pts = ff->pts_base + (i64)ff->samples_sent;
+    send_audio_frame(d, ff, ff->frame);
+
+    ff->fifo_start += n;
+    ff->fifo_length = 0;
+    ff->samples_sent += n;
+  }
+
+  send_audio_frame(d, ff, 0);
+}
+
+// The mixed track goes through alimiter before Opus. alimiter works in double,
+// so feed it doubles directly instead of making the graph convert twice.
+internal void init_audio_limiter(struct AudioLimiter *lim, i32 frame_size) {
+  lim->graph = avfilter_graph_alloc();
+  expect(lim->graph != 0);
+
+  const AVFilter *buffersrc = avfilter_get_by_name("abuffer");
+  const AVFilter *limiter = avfilter_get_by_name("alimiter");
+  const AVFilter *buffersink = avfilter_get_by_name("abuffersink");
+  expect(buffersrc != 0 && limiter != 0 && buffersink != 0, "audio filter lookup");
+
+  lim->buffersrc_ctx = avfilter_graph_alloc_filter(lim->graph, buffersrc, "in");
+  expect(lim->buffersrc_ctx != 0, "avfilter_graph_alloc_filter(abuffer)");
+
+  AVBufferSrcParameters *params = av_buffersrc_parameters_alloc();
+  expect(params != 0);
+  params->format = AV_SAMPLE_FMT_DBL;
+  params->sample_rate = AUDIO_SAMPLE_RATE;
+  params->time_base = (AVRational){1, AUDIO_SAMPLE_RATE};
+  av_channel_layout_default(&params->ch_layout, AUDIO_CHANNELS);
+  i32 ret = av_buffersrc_parameters_set(lim->buffersrc_ctx, params);
+  av_channel_layout_uninit(&params->ch_layout);
+  av_free(params);
+  expect(ret >= 0, "av_buffersrc_parameters_set(abuffer)");
+
+  ret = avfilter_init_dict(lim->buffersrc_ctx, 0);
+  expect(ret >= 0, "avfilter_init_dict(abuffer)");
+
+  AVFilterContext *limiter_ctx = avfilter_graph_alloc_filter(lim->graph, limiter, "limit");
+  expect(limiter_ctx != 0, "avfilter_graph_alloc_filter(alimiter)");
+  ret = av_opt_set(limiter_ctx->priv, "latency", "1", 0);
+  expect(ret >= 0, "av_opt_set(alimiter)");
+  ret = avfilter_init_str(limiter_ctx, 0);
+  expect(ret >= 0, "avfilter_init_str(alimiter)");
+
+  ret = avfilter_graph_create_filter(&lim->buffersink_ctx, buffersink, "out", "sample_formats=flt:samplerates=48000:channel_layouts=stereo", 0, lim->graph);
+  expect(ret >= 0, "avfilter_graph_create_filter(abuffersink)");
+
+  ret = avfilter_link(lim->buffersrc_ctx, 0, limiter_ctx, 0);
+  expect(ret >= 0, "avfilter_link");
+  ret = avfilter_link(limiter_ctx, 0, lim->buffersink_ctx, 0);
+  expect(ret >= 0, "avfilter_link");
+  ret = avfilter_graph_config(lim->graph, 0);
+  expect(ret >= 0, "avfilter_graph_config(audio)");
+
+  lim->in_frame = av_frame_alloc();
+  lim->out_frame = av_frame_alloc();
+  expect(lim->in_frame != 0 && lim->out_frame != 0);
+
+  lim->in_frame->format = AV_SAMPLE_FMT_DBL;
+  lim->in_frame->sample_rate = AUDIO_SAMPLE_RATE;
+  av_channel_layout_default(&lim->in_frame->ch_layout, AUDIO_CHANNELS);
+  lim->in_frame->nb_samples = frame_size;
+  ret = av_frame_get_buffer(lim->in_frame, 0);
+  expect(ret >= 0);
+
+  lim->samples_in = 0;
+}
+
+internal void audio_limiter_drain(struct Data *d) {
+  struct AudioLimiter *lim = &d->audio_limiter;
+  struct FFmpegAudioData *mixed = &d->ffmpeg_audio_mixed;
+
+  while (1) {
+    i32 ret = av_buffersink_get_frame(lim->buffersink_ctx, lim->out_frame);
+    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+      break;
+    }
+    expect(ret >= 0, "av_buffersink_get_frame");
+    audio_fifo_append(mixed, (const f32 *)lim->out_frame->data[0], (u32)lim->out_frame->nb_samples);
+    av_frame_unref(lim->out_frame);
+  }
+
+  encode_audio_from_fifo(d, mixed);
+}
+
+internal void audio_limiter_feed_frame(struct Data *d, const f32 *output, const f32 *input, u32 n_frames) {
+  struct AudioLimiter *lim = &d->audio_limiter;
+
+  i32 ret = av_frame_make_writable(lim->in_frame);
+  expect(ret >= 0, "av_frame_make_writable(limiter)");
+
+  double *dst = (double *)lim->in_frame->data[0];
+  u32 count = n_frames * AUDIO_CHANNELS;
+  for (u32 i = 0; i < count; i++) {
+    dst[i] = (double)output[i] + (double)input[i] * (double)TARGET_INPUT_NODE_VOLUME;
+  }
+
+  lim->in_frame->nb_samples = (i32)n_frames;
+  lim->in_frame->pts = (i64)lim->samples_in;
+  lim->samples_in += n_frames;
+
+  ret = av_buffersrc_add_frame_flags(lim->buffersrc_ctx, lim->in_frame, AV_BUFFERSRC_FLAG_KEEP_REF);
+  expect(ret >= 0, "av_buffersrc_add_frame_flags(limiter)");
+
+  audio_limiter_drain(d);
+}
+
+internal void flush_audio_limiter(struct Data *d) {
+  struct AudioLimiter *lim = &d->audio_limiter;
+  if (lim->graph == 0) {
+    return;
+  }
+
+  i32 ret = av_buffersrc_add_frame_flags(lim->buffersrc_ctx, 0, 0);
+  expect(ret >= 0, "av_buffersrc_add_frame_flags(NULL)");
+  audio_limiter_drain(d);
+}
+
+// End the mix on the same sample as the shorter stem: push the remaining
+// common samples through the limiter, then drain it. The source FIFOs are left
+// untouched so each stem's own flush still includes its tail.
+internal void flush_mixed_audio(struct Data *d) {
+  if (d->start_ns != -1 && d->audio_output.aligned != 0 && d->audio_input.aligned != 0) {
+    struct FFmpegAudioData *output = &d->ffmpeg_audio_output;
+    struct FFmpegAudioData *input = &d->ffmpeg_audio_input;
+    u32 n = output->fifo_length;
+    if (input->fifo_length < n) {
+      n = input->fifo_length;
+    }
+    if (n != 0) {
+      audio_limiter_feed_frame(d, output->fifo + (size_t)output->fifo_start * AUDIO_CHANNELS, input->fifo + (size_t)input->fifo_start * AUDIO_CHANNELS, n);
+    }
+  }
+
+  flush_audio_limiter(d);
+  flush_audio(d, &d->ffmpeg_audio_mixed);
+}
+
+// Drop everything before the common start so this source's sample 0 and the
+// mixed/stem timeline start at the same instant.
+internal void audio_source_trim(struct AudioSource *src) {
+  struct Data *d = src->d;
+  struct FFmpegAudioData *ff = src->stem;
+
+  i64 delta = atomic_load(&d->start_ns) - atomic_load(&src->first_ns);
+  u64 drop = 0;
+  if (delta > 0) {
+    drop = (u64)av_rescale_q(delta, (AVRational){1, SPA_NSEC_PER_SEC}, (AVRational){1, AUDIO_SAMPLE_RATE});
+  }
+
+  if (drop >= ff->fifo_length) {
+    src->pending_drop = drop - ff->fifo_length;
+    ff->fifo_start = 0;
+    ff->fifo_length = 0;
+  } else {
+    ff->fifo_start += (u32)drop;
+    ff->fifo_length -= (u32)drop;
+    src->pending_drop = 0;
+  }
+
+  src->aligned = 1;
+  ff->started = 1;
+  ff->pts_base = 0;
+}
+
+internal void maybe_set_start(struct Data *d) {
+  if (atomic_load(&d->start_ns) != -1) {
+    return;
+  }
+
+  i64 video = atomic_load(&d->video_first_ns);
+  i64 output = atomic_load(&d->audio_output.first_ns);
+  i64 input = atomic_load(&d->audio_input.first_ns);
+  if (video == -1 || output == -1 || input == -1) {
+    return;
+  }
+
+  i64 start = video;
+  if (output > start) {
+    start = output;
+  }
+  if (input > start) {
+    start = input;
+  }
+
+  // Both audio callbacks run on the audio thread, so the trim below is only
+  // safe when this function is called from that thread (never the video path).
+  i64 expected = -1;
+  if (!atomic_compare_exchange_strong(&d->start_ns, &expected, start)) {
+    return;
+  }
+
+  audio_source_trim(&d->audio_output);
+  audio_source_trim(&d->audio_input);
+
+  d->ffmpeg_audio_mixed.started = 1;
+  d->ffmpeg_audio_mixed.pts_base = 0;
+}
+
+// Produce output stem, input stem and mixed frame in lockstep so all three
+// timelines consume the same samples. If either source is short, wait.
+internal void audio_pump(struct Data *d) {
+  if (d->start_ns == -1 || d->audio_output.aligned == 0 || d->audio_input.aligned == 0) {
+    return;
+  }
+
+  i32 frame_size = d->ffmpeg_audio_mixed.avctx->frame_size;
+  expect(frame_size > 0, "opus frame_size");
+
+  struct FFmpegAudioData *output = &d->ffmpeg_audio_output;
+  struct FFmpegAudioData *input = &d->ffmpeg_audio_input;
+
+  while (output->fifo_length >= (u32)frame_size && input->fifo_length >= (u32)frame_size) {
+    audio_send_front_frame(d, output);
+    audio_send_front_frame(d, input);
+
+    const f32 *output_samples = output->fifo + (size_t)output->fifo_start * AUDIO_CHANNELS;
+    const f32 *input_samples = input->fifo + (size_t)input->fifo_start * AUDIO_CHANNELS;
+    audio_limiter_feed_frame(d, output_samples, input_samples, (u32)frame_size);
+
+    output->fifo_start += (u32)frame_size;
+    output->fifo_length -= (u32)frame_size;
+    input->fifo_start += (u32)frame_size;
+    input->fifo_length -= (u32)frame_size;
+  }
+}
+
+internal void audio_source_append(struct AudioSource *src, const u8 *data, u32 n_frames, i64 buffer_ns) {
+  struct Data *d = src->d;
+  struct FFmpegAudioData *ff = src->stem;
+
+  atomic_store(&src->last_delivery_ns, monotonic_ns());
+
+  if (src->seen == 0) {
+    src->seen = 1;
+    atomic_store(&src->first_ns, buffer_ns);
+  }
+
+  if (src->aligned != 0 && src->pending_drop != 0) {
+    u32 skip = src->pending_drop > n_frames ? n_frames : (u32)src->pending_drop;
+    src->pending_drop -= skip;
+    data += (size_t)skip * AUDIO_FRAME_BYTES;
+    n_frames -= skip;
+    if (n_frames == 0) {
+      return;
+    }
+  }
+
+  audio_fifo_append(ff, (const f32 *)data, n_frames);
+
+  if (src->aligned == 0) {
+    maybe_set_start(d);
+  }
+  if (atomic_load(&d->start_ns) != -1 && src->aligned != 0) {
+    audio_pump(d);
+  }
+}
+
+internal void maybe_finish_negotiation(struct Data *d) {
+  if (atomic_load(&d->negotiation_done) != 0) {
+    return;
+  }
+  if (atomic_load(&d->pipewire_video.format_negotiated) == 0 || atomic_load(&d->audio_output.pw.rate) == 0 || atomic_load(&d->audio_input.pw.rate) == 0) {
+    return;
+  }
+
+  atomic_store(&d->watchdog_start_ns, monotonic_ns());
+  if (atomic_exchange(&d->negotiation_done, 1) == 0) {
+    pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
+  }
 }
 
 internal void on_param_changed_video(void *userdata, u32 id, const struct spa_pod *param) {
@@ -799,11 +1232,7 @@ internal void on_param_changed_video(void *userdata, u32 id, const struct spa_po
 
   d->pipewire_video.format_negotiated = 1;
   puts("format fixated, requesting DMABUF buffers");
-  if (d->init) {
-    pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
-  } else {
-    d->init = 1;
-  }
+  maybe_finish_negotiation(d);
 }
 
 internal void on_process_video(void *userdata) {
@@ -831,13 +1260,17 @@ internal void on_process_video(void *userdata) {
     return;
   }
 
-  i64 pts;
-  if (unlikely(d->first == -1)) {
-    d->first = h->pts;
-    pts = 0;
-  } else {
-    pts = (h->pts - d->first) / 6945795;
+  if (atomic_load(&d->video_first_ns) == -1) {
+    atomic_store(&d->video_first_ns, h->pts);
   }
+  // The start gate is completed by the audio thread (it owns the source
+  // buffers); this path only waits for it.
+  i64 start = atomic_load(&d->start_ns);
+  if (start == -1 || h->pts < start) {
+    pw_stream_queue_buffer(d->pipewire_video.stream, b);
+    return;
+  }
+  i64 pts = (h->pts - start) / 6945795;
 
   u32 planes = 0;
   while (planes < buf->n_datas && buf->datas[planes].type == SPA_DATA_DmaBuf) {
@@ -910,7 +1343,7 @@ internal void on_process_video(void *userdata) {
 
     while ((ret = avcodec_send_frame(ff->avctx, ff->nv12_frame)) == AVERROR(EAGAIN)) {
       while (avcodec_receive_packet(ff->avctx, ff->pkt) == 0) {
-        test_save_mkv_pkt(ff);
+        write_video_packet(d);
       }
     }
     av_frame_unref(ff->nv12_frame);
@@ -920,7 +1353,7 @@ internal void on_process_video(void *userdata) {
       break;
     }
     while (avcodec_receive_packet(ff->avctx, ff->pkt) == 0) {
-      test_save_mkv_pkt(ff);
+      write_video_packet(d);
     }
   }
 }
@@ -945,7 +1378,6 @@ internal void setup_pipewire_video(struct Data *data) {
   // 6945795ns->s for my primary monitor
   // TODO: get this number dynamically from pipewire
   data->ffmpeg_video.time_base = (AVRational){.num = 1'389'159, .den = 200'000'000};
-  data->first = -1;
 
   init_vulkan_device(&data->ffmpeg_video);
   const VkFormat *vk_formats = av_vkfmt_from_pixfmt(AV_PIX_FMT_BGRA);
@@ -1026,67 +1458,84 @@ internal void setup_pipewire_video(struct Data *data) {
 }
 
 internal void on_param_changed_audio(void *userdata, u32 id, const struct spa_pod *param) {
-  struct Data *d = (struct Data *)userdata;
+  struct AudioSource *src = (struct AudioSource *)userdata;
+  struct Data *d = src->d;
+
   if (param == NULL || id != SPA_PARAM_Format) {
     return;
   }
   struct spa_audio_info_raw info;
   i32 ret = spa_format_audio_raw_parse(param, &info);
   expect(ret >= 0);
-  d->pipewire_audio.format = info.format;
-  d->pipewire_audio.rate = info.rate;
-  printf("Got params: %u Hz, %u ch, %u\n", info.rate, info.channels, info.format);
-  if (d->init) {
-    pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
-  } else {
-    d->init = 1;
+
+  // The encoder feeds libopus directly from the PipeWire buffer: no conversion
+  // or resampling stage. Reject anything else instead of silently adding one.
+  if (info.format != SPA_AUDIO_FORMAT_F32 || info.channels != AUDIO_CHANNELS || info.rate != AUDIO_SAMPLE_RATE) {
+    fprintf(stderr, "ERROR: unsupported %s format %s, %u ch, %u Hz (want F32, %u ch, %u Hz)\n", src->name, spa_debug_type_find_name(spa_type_audio_format, info.format), info.channels, info.rate,
+            (u32)AUDIO_CHANNELS, (u32)AUDIO_SAMPLE_RATE);
+    fail_stream(d, "unsupported audio format");
+    return;
   }
+
+  src->pw.format = info.format;
+  atomic_store(&src->pw.rate, info.rate);
+  printf("Got %s params: %u Hz, %u ch, %u\n", src->name, info.rate, info.channels, info.format);
+  maybe_finish_negotiation(d);
 }
 
 internal void on_process_audio(void *userdata) {
-  struct Data *d = (struct Data *)userdata;
-  struct pw_buffer *b;
-  struct spa_buffer *buf;
+  struct AudioSource *src = (struct AudioSource *)userdata;
+  struct FFmpegAudioData *ff = src->stem;
 
-  b = pw_stream_dequeue_buffer(d->pipewire_audio.stream);
+  struct pw_buffer *b = pw_stream_dequeue_buffer(src->pw.stream);
   if (unlikely(b == 0)) {
     pw_log_warn("out of buffers: %m");
     return;
   }
 
-  buf = b->buffer;
-
-  if (unlikely(buf->datas[0].data == NULL)) {
-    pw_stream_queue_buffer(d->pipewire_audio.stream, b);
+  // During negotiation and encoder setup the audio side is disabled.
+  if (unlikely(atomic_load(&src->d->audio_active) == 0 || ff->avctx == 0)) {
+    pw_stream_queue_buffer(src->pw.stream, b);
     return;
   }
 
-  struct pw_time t;
-  pw_stream_get_time_n(d->pipewire_audio.stream, &t, sizeof(t));
-
-  struct spa_data *sd = buf->datas;
-  u32 size = sd->chunk->size;
-  i32 stride = sd->chunk->stride;
-  u8 *data = (u8 *)sd->data + sd->chunk->offset % sd->maxsize;
-  u32 n_frames = size / (u32)stride;
-  f32 *samples = (f32 *)data;
-  printf("size: %u, stride: %u, n_frames: %u\n", size, stride, n_frames);
-
-  struct FFmpegAudioData *ff = &d->ffmpeg_audio;
-  // TODO: fill frame
-
-  i32 ret = avcodec_send_frame(ff->avctx, ff->frame);
-  expect(ret == 0);
-  while (1) {
-    ret = avcodec_receive_packet(ff->avctx, ff->pkt);
-    if (ret != 0) {
-      break;
-    }
-    test_save_opus_pkt(ff);
+  struct spa_buffer *buf = b->buffer;
+  struct spa_data *sd = &buf->datas[0];
+  if (unlikely(sd->data == 0 || sd->chunk == 0)) {
+    pw_stream_queue_buffer(src->pw.stream, b);
+    return;
   }
 
-  pw_stream_queue_buffer(d->pipewire_audio.stream, b);
-  return;
+  u32 offset = sd->chunk->offset;
+  if (unlikely(offset > sd->maxsize)) {
+    offset = 0;
+  }
+  u32 size = sd->chunk->size;
+  if (size > sd->maxsize - offset) {
+    size = sd->maxsize - offset;
+  }
+  u32 n_frames = size / AUDIO_FRAME_BYTES;
+  if (unlikely(n_frames == 0)) {
+    pw_stream_queue_buffer(src->pw.stream, b);
+    return;
+  }
+
+  // pw_buffer.time is the graph-clock timestamp of this capture cycle in
+  // nanoseconds, the same CLOCK_MONOTONIC domain as the video SPA_META_Header
+  // PTS. Fall back to the pw_time snapshot if a producer leaves it unset.
+  u64 timestamp_ns = b->time;
+  if (unlikely(timestamp_ns == 0)) {
+    struct pw_time t;
+    if (pw_stream_get_time_n(src->pw.stream, &t, sizeof(t)) >= 0 && t.now > 0) {
+      timestamp_ns = (u64)t.now;
+    } else {
+      timestamp_ns = pw_stream_get_nsec(src->pw.stream);
+    }
+  }
+
+  audio_source_append(src, (const u8 *)sd->data + offset, n_frames, (i64)timestamp_ns);
+
+  pw_stream_queue_buffer(src->pw.stream, b);
 }
 
 internal const struct pw_stream_events stream_events_audio = {
@@ -1095,24 +1544,50 @@ internal const struct pw_stream_events stream_events_audio = {
     .process = on_process_audio,
 };
 
-internal void setup_pipewire_audio(struct Data *data) {
-  struct PipeWireAudioData *pw = &data->pipewire_audio;
-  pw->context = pw_context_new(pw_main_loop_get_loop(data->loop), 0, 0);
-  expect(pw->context != 0);
-  pw->core = pw_context_connect(pw->context, 0, 0);
-  expect(pw->core != 0);
-  pw_core_add_listener(pw->core, &(struct spa_hook){}, &core_events, data);
-  pw->registry = pw_core_get_registry(pw->core, PW_VERSION_REGISTRY, 0);
-  struct pw_properties *props =
-      pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Monitor", PW_KEY_STREAM_CAPTURE_SINK, "true", PW_KEY_TARGET_OBJECT, TARGET_NODE, NULL);
-  pw->stream = pw_stream_new(pw->core, "instant-replay", props);
-  pw_stream_add_listener(pw->stream, &(struct spa_hook){}, &stream_events_audio, data);
+internal void setup_pipewire_audio_core(struct Data *data) {
+  struct PipeWireAudioCore *core = &data->audio_core;
+  // Dedicated thread for audio so video filter/encode work on the main loop
+  // cannot stall the audio process callbacks (which caused dropped buffers).
+  core->thread_loop = pw_thread_loop_new("instant-replay-audio", 0);
+  expect(core->thread_loop != 0, "pw_thread_loop_new");
+  core->context = pw_context_new(pw_thread_loop_get_loop(core->thread_loop), 0, 0);
+  expect(core->context != 0);
+  core->core = pw_context_connect(core->context, 0, 0);
+  expect(core->core != 0);
+  pw_core_add_listener(core->core, &core->core_listener, &core_events, data);
+  core->registry = pw_core_get_registry(core->core, PW_VERSION_REGISTRY, 0);
+  expect(core->registry != 0);
+  i32 ret = pw_thread_loop_start(core->thread_loop);
+  expect(ret == 0, "pw_thread_loop_start");
+  data->audio_thread_loop_running = 1;
+}
+
+// Both audio streams share one core/connection; pw_stream is per-node, not
+// per-connection. capture_sink selects the sink monitor path, so it must be
+// false for a source node or WirePlumber will target the default sink instead.
+internal void setup_pipewire_audio(struct Data *data, struct AudioSource *src, const c8 *name, const c8 *target, u32 capture_sink) {
+  struct PipeWireAudioData *pw = &src->pw;
+  src->d = data;
+  src->name = name;
+  atomic_store(&src->first_ns, -1);
+
+  struct pw_properties *props = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_MEDIA_ROLE, "Monitor", PW_KEY_TARGET_OBJECT, target, NULL);
+  expect(props != 0);
+  if (capture_sink) {
+    expect(pw_properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true") >= 0);
+  }
+
+  pw_thread_loop_lock(data->audio_core.thread_loop);
+  pw->stream = pw_stream_new(data->audio_core.core, name, props);
+  expect(pw->stream != 0);
+  pw_stream_add_listener(pw->stream, &pw->stream_listener, &stream_events_audio, src);
   u8 buffer[2048];
   struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
   const u32 num_params = 1;
   const struct spa_pod *params[num_params];
-  params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .channels = 2, .rate = 48000));
+  params[0] = spa_format_audio_raw_build(&b, SPA_PARAM_EnumFormat, &SPA_AUDIO_INFO_RAW_INIT(.format = SPA_AUDIO_FORMAT_F32, .channels = AUDIO_CHANNELS, .rate = AUDIO_SAMPLE_RATE));
   i32 ret = pw_stream_connect(pw->stream, PW_DIRECTION_INPUT, PW_ID_ANY, (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS), params, num_params);
+  pw_thread_loop_unlock(data->audio_core.thread_loop);
   expect(ret == 0);
 }
 
@@ -1123,8 +1598,8 @@ internal void init_ffmpeg_audio(struct FFmpegAudioData *data, u32 sample_rate) {
   expect(data->avctx != 0, "avcodec_alloc_context3");
   data->avctx->sample_fmt = AV_SAMPLE_FMT_FLT;
   data->avctx->sample_rate = (i32)sample_rate;
-  data->avctx->bit_rate = 64'000;
-  av_channel_layout_default(&data->avctx->ch_layout, 2);
+  data->avctx->bit_rate = 96'000;
+  av_channel_layout_default(&data->avctx->ch_layout, AUDIO_CHANNELS);
   AVDictionary *opts = NULL;
   // "application" can be "voip", "audio", or "lowdelay"
   av_dict_set(&opts, "application", "audio", 0);
@@ -1154,10 +1629,41 @@ internal void init_ffmpeg_audio(struct FFmpegAudioData *data, u32 sample_rate) {
   expect(ret == 0);
 }
 
+internal void free_ffmpeg_audio(struct FFmpegAudioData *data) {
+  av_packet_free(&data->pkt);
+  av_frame_free(&data->frame);
+  avcodec_free_context(&data->avctx);
+  free(data->fifo);
+  data->fifo = 0;
+}
+
 internal void signal_handler(void *userdata, i32 signal) {
   (void)signal;
   struct Data *d = (struct Data *)userdata;
   pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
+}
+
+internal void audio_watchdog(void *userdata, u64 expirations) {
+  (void)expirations;
+  struct Data *d = (struct Data *)userdata;
+  u64 now = monotonic_ns();
+
+  if (atomic_load(&d->start_ns) == -1) {
+    if (now - atomic_load(&d->watchdog_start_ns) >= 2u * (u64)SPA_NSEC_PER_SEC) {
+      fprintf(stderr, "ERROR: timed out waiting for video/input/output to start\n");
+      atomic_store(&d->failed, 1);
+      pw_main_loop_quit(d->loop);
+    }
+    return;
+  }
+
+  u64 stall = (u64)SPA_NSEC_PER_SEC;
+  u64 output_last = atomic_load(&d->audio_output.last_delivery_ns);
+  u64 input_last = atomic_load(&d->audio_input.last_delivery_ns);
+  if ((output_last != 0 && now - output_last > stall) || (input_last != 0 && now - input_last > stall)) {
+    puts("audio source stalled, ending recording");
+    pw_main_loop_quit(d->loop);
+  }
 }
 
 int main(int argc, char *argv[]) {
@@ -1165,7 +1671,21 @@ int main(int argc, char *argv[]) {
   i32 ret;
   // setvbuf(stdout, NULL, _IONBF, 0);
 
+  // pw_loop_add_signal() installs a signalfd and blocks the signal only in the
+  // calling thread. Block them before creating any thread (e.g. the audio
+  // thread loop) so every thread inherits the mask and the signal stays pending
+  // for the main loop's signalfd instead of killing a worker by default action.
+  sigset_t stop_signals;
+  sigemptyset(&stop_signals);
+  sigaddset(&stop_signals, SIGINT);
+  sigaddset(&stop_signals, SIGHUP);
+  sigaddset(&stop_signals, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
+
   struct Data data = {0};
+  data.start_ns = -1;
+  data.video_first_ns = -1;
+  pthread_mutex_init(&data.mux_mutex, 0);
 
   pw_init(&argc, &argv);
 
@@ -1173,7 +1693,17 @@ int main(int argc, char *argv[]) {
   expect(data.loop != 0);
 
   setup_pipewire_video(&data);
-  setup_pipewire_audio(&data);
+  setup_pipewire_audio_core(&data);
+  data.audio_output.stem = &data.ffmpeg_audio_output;
+  setup_pipewire_audio(&data, &data.audio_output, "instant-replay-output", TARGET_OUTPUT_NODE, 1);
+  data.audio_input.stem = &data.ffmpeg_audio_input;
+  setup_pipewire_audio(&data, &data.audio_input, "instant-replay-input", TARGET_INPUT_NODE, 0);
+
+  atomic_store(&data.watchdog_start_ns, monotonic_ns());
+  data.watchdog = pw_loop_add_timer(pw_main_loop_get_loop(data.loop), audio_watchdog, &data);
+  expect(data.watchdog != 0, "pw_loop_add_timer");
+  struct timespec watchdog_interval = {.tv_sec = 0, .tv_nsec = 250'000'000};
+  pw_loop_update_timer(pw_main_loop_get_loop(data.loop), data.watchdog, &watchdog_interval, &watchdog_interval, false);
 
   pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGINT, signal_handler, &data);
   pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGHUP, signal_handler, &data);
@@ -1182,15 +1712,25 @@ int main(int argc, char *argv[]) {
   // TODO: ways to close: signals, wayland close, org.freedesktop.portal.Session::Closed,
   // org.freedesktop.portal.Session.Close
   pw_main_loop_run(data.loop);
-  if (unlikely(data.failed != 0)) {
+  if (unlikely(atomic_load(&data.failed) != 0)) {
     goto cleanup;
   }
-  expect(data.pipewire_video.format_negotiated == 1 && data.pipewire_audio.rate != 0);
+  expect(atomic_load(&data.pipewire_video.format_negotiated) == 1 && atomic_load(&data.audio_output.pw.rate) != 0 && atomic_load(&data.audio_input.pw.rate) != 0);
 
   init_ffmpeg_video(&data.ffmpeg_video, data.pipewire_video.width, data.pipewire_video.height, data.capture_format, data.color_space, data.color_range);
-  init_ffmpeg_audio(&data.ffmpeg_audio, data.pipewire_audio.rate);
-  test_save_mkv(&data.ffmpeg_video);
-  test_save_opus(&data.ffmpeg_audio);
+
+  // Hold the audio thread lock while creating the encoders/limiter/muxer so no
+  // audio process callback can observe a half-initialized state.
+  pw_thread_loop_lock(data.audio_core.thread_loop);
+  init_ffmpeg_audio(&data.ffmpeg_audio_mixed, atomic_load(&data.audio_output.pw.rate));
+  init_ffmpeg_audio(&data.ffmpeg_audio_output, atomic_load(&data.audio_output.pw.rate));
+  init_ffmpeg_audio(&data.ffmpeg_audio_input, atomic_load(&data.audio_input.pw.rate));
+  init_audio_limiter(&data.audio_limiter, data.ffmpeg_audio_mixed.avctx->frame_size);
+  init_output(&data);
+  atomic_store(&data.watchdog_start_ns, monotonic_ns());
+  atomic_store(&data.audio_active, 1);
+  pw_thread_loop_unlock(data.audio_core.thread_loop);
+
   pw_main_loop_run(data.loop);
 
   if (data.ffmpeg_video.avctx != 0) {
@@ -1198,7 +1738,7 @@ int main(int argc, char *argv[]) {
     while (av_buffersink_get_frame(data.ffmpeg_video.buffersink_ctx, data.ffmpeg_video.nv12_frame) >= 0) {
       while ((ret = avcodec_send_frame(data.ffmpeg_video.avctx, data.ffmpeg_video.nv12_frame)) == AVERROR(EAGAIN)) {
         while (avcodec_receive_packet(data.ffmpeg_video.avctx, data.ffmpeg_video.pkt) == 0) {
-          test_save_mkv_pkt(&data.ffmpeg_video);
+          write_video_packet(&data);
         }
       }
       av_frame_unref(data.ffmpeg_video.nv12_frame);
@@ -1208,27 +1748,34 @@ int main(int argc, char *argv[]) {
 
     while ((ret = avcodec_send_frame(data.ffmpeg_video.avctx, NULL)) == AVERROR(EAGAIN)) {
       while (avcodec_receive_packet(data.ffmpeg_video.avctx, data.ffmpeg_video.pkt) == 0) {
-        test_save_mkv_pkt(&data.ffmpeg_video);
+        write_video_packet(&data);
       }
     }
     while (avcodec_receive_packet(data.ffmpeg_video.avctx, data.ffmpeg_video.pkt) == 0) {
-      test_save_mkv_pkt(&data.ffmpeg_video);
+      write_video_packet(&data);
     }
-    test_save_mkv_done(&data.ffmpeg_video);
   }
 
-  ret = avcodec_send_frame(data.ffmpeg_audio.avctx, 0);
-  expect(ret == 0);
-  while (1) {
-    ret = avcodec_receive_packet(data.ffmpeg_audio.avctx, data.ffmpeg_audio.pkt);
-    if (ret != 0) {
-      break;
-    }
-    test_save_opus_pkt(&data.ffmpeg_audio);
+  // Stop the audio thread first so no process callback races the drain.
+  if (data.audio_thread_loop_running) {
+    pw_thread_loop_stop(data.audio_core.thread_loop);
+    data.audio_thread_loop_running = 0;
   }
-  test_save_opus_done(&data.ffmpeg_audio);
+
+  if (data.ffmpeg_audio_mixed.avctx != 0) {
+    flush_mixed_audio(&data);
+    flush_audio(&data, &data.ffmpeg_audio_output);
+    flush_audio(&data, &data.ffmpeg_audio_input);
+  }
+  finish_output(&data);
 
 cleanup:
+  if (data.audio_thread_loop_running) {
+    pw_thread_loop_stop(data.audio_core.thread_loop);
+    data.audio_thread_loop_running = 0;
+  }
+  atomic_store(&data.audio_active, 0);
+
   avfilter_graph_free(&data.ffmpeg_video.filter_graph);
   av_frame_free(&data.ffmpeg_video.drm_frame);
   av_frame_free(&data.ffmpeg_video.nv12_frame);
@@ -1238,23 +1785,52 @@ cleanup:
   av_buffer_unref(&data.ffmpeg_video.frames_ref);
   av_buffer_unref(&data.ffmpeg_video.device_ref);
 
-  av_packet_free(&data.ffmpeg_audio.pkt);
-  av_frame_free(&data.ffmpeg_audio.frame);
-  avcodec_free_context(&data.ffmpeg_audio.avctx);
+  avfilter_graph_free(&data.audio_limiter.graph);
+  av_frame_free(&data.audio_limiter.in_frame);
+  av_frame_free(&data.audio_limiter.out_frame);
+
+  free_ffmpeg_audio(&data.ffmpeg_audio_mixed);
+  free_ffmpeg_audio(&data.ffmpeg_audio_output);
+  free_ffmpeg_audio(&data.ffmpeg_audio_input);
+
+  if (data.ofmt_ctx != 0) {
+    if (data.ofmt_ctx->pb != 0) {
+      avio_closep(&data.ofmt_ctx->pb);
+    }
+    avformat_free_context(data.ofmt_ctx);
+    data.ofmt_ctx = 0;
+  }
 
   pending_queue_all(&data);
   pw_stream_destroy(data.pipewire_video.stream);
-  pw_stream_destroy(data.pipewire_audio.stream);
+  if (data.audio_core.thread_loop != 0) {
+    pw_stream_destroy(data.audio_output.pw.stream);
+    pw_stream_destroy(data.audio_input.pw.stream);
+  }
   pw_proxy_destroy((struct pw_proxy *)data.pipewire_video.registry);
-  pw_proxy_destroy((struct pw_proxy *)data.pipewire_audio.registry);
+  if (data.audio_core.registry != 0) {
+    pw_proxy_destroy((struct pw_proxy *)data.audio_core.registry);
+  }
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), dbus_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), wl_source);
   // pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), signal_source);
+  if (data.watchdog != 0) {
+    pw_loop_destroy_source(pw_main_loop_get_loop(data.loop), data.watchdog);
+    data.watchdog = 0;
+  }
   pw_core_disconnect(data.pipewire_video.core);
-  pw_core_disconnect(data.pipewire_audio.core);
+  if (data.audio_core.core != 0) {
+    pw_core_disconnect(data.audio_core.core);
+  }
   pw_context_destroy(data.pipewire_video.context);
-  pw_context_destroy(data.pipewire_audio.context);
+  if (data.audio_core.context != 0) {
+    pw_context_destroy(data.audio_core.context);
+  }
+  if (data.audio_core.thread_loop != 0) {
+    pw_thread_loop_destroy(data.audio_core.thread_loop);
+  }
   pw_main_loop_destroy(data.loop);
+  pthread_mutex_destroy(&data.mux_mutex);
 
   sd_bus_flush_close_unref(data.pipewire_video.bus);
   return data.failed != 0 ? 1 : 0;

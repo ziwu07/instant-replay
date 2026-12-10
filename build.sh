@@ -2,7 +2,7 @@
 set -e -u
 cc="clang"
 warn_flags="-Wall -Wextra -Wpedantic -Wshadow -Wenum-conversion -Wassign-enum -Wno-gnu-zero-variadic-macro-arguments -Wno-gnu-statement-expression-from-macro-expansion -Wno-c2y-extensions -Wno-unused-variable -Wno-unused-function"
-library_flags="-I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2 -D_REENTRANT -fno-strict-aliasing -fno-strict-overflow -lpipewire-0.3 -lsystemd -lavutil -lavcodec -lavformat -lavfilter"
+library_flags="-I/usr/include/pipewire-0.3 -I/usr/include/spa-0.2 -D_REENTRANT -pthread -fno-strict-aliasing -fno-strict-overflow -lpipewire-0.3 -lsystemd -lavutil -lavcodec -lavformat -lavfilter"
 common_flags="-std=c23 -march=native -flto=thin"
 opt_debug_flag="-O0"
 opt_flag="-O3"
