@@ -17,6 +17,8 @@
 #define PATH_MAX_LENGTH 128
 #define RESTORE_TOKEN_FILE "restore_token"
 #define RESTORE_TOKEN_MAX_LENGTH 512
+#define VIDEO_BITRATE 10'000'000
+#define AUDIO_BITRATE 96'000
 
 // target.object matches node.name or object.path, not node.description.
 // Descriptions: "XONAR SOUND CARD Analog Stereo" / "Easy Effects Source".
@@ -27,6 +29,26 @@
 #define AUDIO_CHANNELS 2
 #define AUDIO_SAMPLE_RATE 48000
 #define AUDIO_FRAME_BYTES (AUDIO_CHANNELS * (u32)sizeof(f32))
+
+// Replay ring sizes, in MiB.
+#define RING_BUFFER_VIDEO_SIZE 1024
+#define RING_BUFFER_MIXED_AUDIO_SIZE 64
+#define RING_BUFFER_OUTPUT_AUDIO_SIZE 64
+#define RING_BUFFER_INPUT_AUDIO_SIZE 64
+
+// The keyframe list is a fixed-size ring as well; 1024 MiB of video at
+// 10 Mbps is roughly 819 s, so even a keyframe every half second needs fewer
+// than 2000 entries.
+#define RING_BUFFER_VIDEO_KEYFRAME_COUNT 8192
+
+// Roughly one keyframe per second at the capture time base (about 144 Hz).
+#define REPLAY_VIDEO_GOP_FRAMES 144
+
+// Upper bound requested from the portal. Without this the compositor falls
+// back to the output refresh rate, ignoring the variable-framerate field.
+#define REPLAY_VIDEO_MAX_FRAMERATE 60
+
+#define REPLAY_OUTPUT_PREFIX "replay-"
 
 typedef int8_t i8;
 typedef uint8_t u8;

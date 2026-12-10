@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -20,6 +21,7 @@
 #include <pipewire/stream.h>
 #include <pipewire/thread-loop.h>
 
+#include <spa/buffer/meta.h>
 #include <spa/debug/types.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/video/format-utils.h>
@@ -42,6 +44,7 @@
 #include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
 
+#include <libdrm/drm.h>
 #include <libdrm/drm_fourcc.h>
 
 #include "instant-replay-common.h"
@@ -53,6 +56,52 @@ internal u64 monotonic_ns(void) {
   return (u64)ts.tv_sec * (u64)SPA_NSEC_PER_SEC + (u64)ts.tv_nsec;
 }
 
+// ---------------------------------------------------------------------------
+// Replay rings
+//
+// Encoded packets are appended to fixed-size anonymous mappings. Records never
+// straddle the end of a mapping: a PAD record fills the remaining space and the
+// next record starts at offset 0. The oldest complete records are evicted
+// before a write, so read_pos always points at a record header.
+// ---------------------------------------------------------------------------
+
+enum ReplayStream {
+  REPLAY_STREAM_VIDEO = 0,
+  REPLAY_STREAM_MIXED,
+  REPLAY_STREAM_OUTPUT,
+  REPLAY_STREAM_INPUT,
+  REPLAY_STREAM_COUNT,
+};
+
+#define REPLAY_RECORD_PAD (1u << 31)
+#define REPLAY_RECORD_ALIGN 64
+#define REPLAY_HUGE_PAGE (2u * 1024u * 1024u)
+
+struct ReplayRecord {
+  u32 size;
+  u32 flags;
+  i64 pts;
+  i64 dts;
+  i64 duration;
+};
+
+struct ReplayKeyframe {
+  u64 pos;
+  i64 pts;
+  i64 dts;
+};
+
+struct ReplayRing {
+  u8 *base;
+  u64 capacity;
+  u64 write_pos;
+  u64 read_pos;
+  struct ReplayKeyframe *keyframes;
+  u32 keyframe_capacity;
+  u32 keyframe_head;
+  u32 keyframe_count;
+};
+
 struct FFmpegVideoData {
   AVCodecContext *avctx;
   AVRational time_base;
@@ -63,7 +112,6 @@ struct FFmpegVideoData {
   AVFrame *nv12_frame;
   AVDRMFrameDescriptor drm_desc;
   AVPacket *pkt;
-  AVStream *out_stream;
   AVFilterGraph *filter_graph;
   AVFilterContext *buffersrc_ctx;
   AVFilterContext *convert_ctx;
@@ -90,7 +138,7 @@ struct FFmpegAudioData {
   AVCodecContext *avctx;
   AVFrame *frame;
   AVPacket *pkt;
-  AVStream *out_stream;
+  enum ReplayStream replay_stream;
   // Interleaved F32 samples. For the stems this is the captured source FIFO;
   // for the mixed track it holds post-limiter samples. PipeWire hands out
   // arbitrary chunk sizes and the limiter emits arbitrary frame sizes, so both
@@ -142,6 +190,16 @@ struct AudioSource {
   u32 aligned;
 };
 
+// A screencast buffer libplacebo is still holding. The syncobj fds are dup'd
+// per dequeue so the release point can be signalled once the GPU read is done.
+struct PendingBuffer {
+  struct pw_buffer *buffer;
+  i32 acquire_fd;
+  i32 release_fd;
+  u64 acquire_point;
+  u64 release_point;
+};
+
 struct Data {
   struct FFmpegVideoData ffmpeg_video;
   struct FFmpegAudioData ffmpeg_audio_mixed;
@@ -154,8 +212,8 @@ struct Data {
   struct AudioSource audio_input;
   struct pw_main_loop *loop;
   struct spa_source *watchdog;
-  pthread_mutex_t mux_mutex;
-  AVFormatContext *ofmt_ctx;
+  struct ReplayRing replay[REPLAY_STREAM_COUNT];
+  _Atomic u32 replay_ready;
   u64 modifier;
   enum AVPixelFormat capture_format;
   enum AVColorSpace color_space;
@@ -168,7 +226,8 @@ struct Data {
   _Atomic u32 failed;
   u32 audio_thread_loop_running;
   u32 printed_buffer;
-  struct pw_buffer *pending_buffers[8];
+  i32 sync_drm_fd;
+  struct PendingBuffer pending_buffers[8];
   u32 pending_head;
   u32 pending_tail;
 };
@@ -376,6 +435,7 @@ internal void ensure_cache_directory(void) {
   }
 }
 
+#if 0
 internal void load_restore_token(c8 *token, u32 capacity) {
   token[0] = 0;
 
@@ -429,6 +489,15 @@ internal void save_restore_token(const c8 *token) {
   }
   close(fd);
 }
+#else
+internal void load_restore_token(c8 *token, u32 capacity) {
+  (void)token, (void)capacity;
+}
+internal void save_restore_token(const c8 *token) {
+  (void)token;
+}
+
+#endif
 
 internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
   (void)ret_error;
@@ -555,7 +624,7 @@ internal void screen_cast_portal(struct PipeWireVideoData *info) {
   // assert(source_types & 2);
 
   struct State state = {};
-  c8 restore_token[RESTORE_TOKEN_MAX_LENGTH];
+  c8 restore_token[RESTORE_TOKEN_MAX_LENGTH] = {};
   load_restore_token(restore_token, sizeof(restore_token));
 
   ret = sd_bus_match_signal(info->bus, 0, 0, 0, "org.freedesktop.portal.Request", 0, request_handler, &state);
@@ -566,11 +635,11 @@ internal void screen_cast_portal(struct PipeWireVideoData *info) {
   call_method_screen_cast(info->bus, "CreateSession", 0, "a{sv}", 2, "handle_token", "s", CREATE_SESSION_TOKEN, "session_handle_token", "s", "capture_session_token");
   WAIT_FOR_BUS_PROCESS(info->bus, state.session_created);
   if (restore_token[0] != 0) {
-    call_method_screen_cast(info->bus, "SelectSources", 0, "oa{sv}", state.session_handle, 6, "handle_token", "s", SELECT_SOURCES_TOKEN, "types", "u", 1, "multiple", "b", 0, "cursor_mode", "u", 2,
+    call_method_screen_cast(info->bus, "SelectSources", 0, "oa{sv}", state.session_handle, 6, "handle_token", "s", SELECT_SOURCES_TOKEN, "types", "u", 2, "multiple", "b", 0, "cursor_mode", "u", 2,
                             "persist_mode", "u", 2, "restore_token", "s", restore_token);
   } else {
-    call_method_screen_cast(info->bus, "SelectSources", 0, "oa{sv}", state.session_handle, 5, "handle_token", "s", SELECT_SOURCES_TOKEN, "types", "u", 1, "multiple", "b", 0, "cursor_mode", "u", 2,
-                            "persist_mode", "u", 2);
+    call_method_screen_cast(info->bus, "SelectSources", 0, "oa{sv}", state.session_handle, 5, "handle_token", "s", SELECT_SOURCES_TOKEN, "types", "u", 2, "multiple", "b", 0, "cursor_mode", "u", 2,
+                            "persist_mode", "u", 0);
   }
   WAIT_FOR_BUS_PROCESS(info->bus, state.source_selected);
   call_method_screen_cast(info->bus, "Start", 0, "osa{sv}", state.session_handle, "", 1, "handle_token", "s", CAPTURE_STARTED_TOKEN);
@@ -624,12 +693,172 @@ internal const c8 swap_red_blue_shader[] = "//!HOOK MAIN\n"
                                            "//!BIND HOOKED\n"
                                            "vec4 hook() { vec4 c = HOOKED_tex(HOOKED_pos); return c.bgra; }\n";
 
+// ---------------------------------------------------------------------------
+// Explicit sync
+//
+// KWin attaches a DRM syncobj timeline to each screencast buffer when the
+// consumer advertises SPA_META_SyncTimeline. The acquire point is signalled
+// once the producer's GPU render into the buffer is done; the release point
+// must be signalled once the consumer is done reading it.
+//
+// Syncobj handles are per-DRM-device, so the first fd we see is used to find
+// and cache the matching render node.
+// ---------------------------------------------------------------------------
+
+internal i32 sync_drm_fd(struct Data *d, i32 syncobj_fd) {
+  if (d->sync_drm_fd != -1) {
+    return d->sync_drm_fd;
+  }
+
+  for (u32 i = 128; i < 192; i++) {
+    c8 path[32];
+    snprintf(path, sizeof(path), "/dev/dri/renderD%u", i);
+    i32 fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+      if (i > 128 && errno == ENOENT) {
+        break;
+      }
+      continue;
+    }
+
+    struct drm_syncobj_handle args = {.fd = syncobj_fd};
+    if (ioctl(fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &args) == 0) {
+      struct drm_syncobj_destroy destroy = {.handle = args.handle};
+      (void)ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+      d->sync_drm_fd = fd;
+      return fd;
+    }
+    close(fd);
+  }
+
+  return -1;
+}
+
+internal u32 sync_wait(i32 drm_fd, i32 syncobj_fd, u64 point) {
+  struct drm_syncobj_handle args = {.fd = syncobj_fd};
+  if (ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &args) != 0) {
+    return 0;
+  }
+  u32 handle = args.handle;
+  struct drm_syncobj_timeline_wait wait = {
+      .handles = (u64)(uintptr_t)&handle,
+      .points = (u64)(uintptr_t)&point,
+      // Absolute CLOCK_MONOTONIC deadline; a small constant here is in the
+      // past and turns the wait into a non-blocking poll.
+      .timeout_nsec = (i64)(monotonic_ns() + SPA_NSEC_PER_SEC),
+      .count_handles = 1,
+      .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+  };
+  i32 ret = ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait);
+  struct drm_syncobj_destroy destroy = {.handle = handle};
+  (void)ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+  return ret == 0;
+}
+
+internal u32 sync_signal(i32 drm_fd, i32 syncobj_fd, u64 point) {
+  struct drm_syncobj_handle args = {.fd = syncobj_fd};
+  if (ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &args) != 0) {
+    return 0;
+  }
+  u32 handle = args.handle;
+  struct drm_syncobj_timeline_array array = {
+      .handles = (u64)(uintptr_t)&handle,
+      .points = (u64)(uintptr_t)&point,
+      .count_handles = 1,
+  };
+  i32 ret = ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &array);
+  struct drm_syncobj_destroy destroy = {.handle = handle};
+  (void)ioctl(drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &destroy);
+  return ret == 0;
+}
+
+// Signal the release point (if any) and drop the sync fd copies.
+internal void buffer_sync_drop(struct Data *d, struct PendingBuffer *pb) {
+  if (pb->release_fd >= 0) {
+    i32 drm_fd = sync_drm_fd(d, pb->release_fd);
+    if (drm_fd >= 0) {
+      (void)sync_signal(drm_fd, pb->release_fd, pb->release_point);
+    }
+    close(pb->release_fd);
+    pb->release_fd = -1;
+  }
+  if (pb->acquire_fd >= 0) {
+    close(pb->acquire_fd);
+    pb->acquire_fd = -1;
+  }
+}
+
+internal void buffer_return(struct Data *d, struct PendingBuffer *pb) {
+  buffer_sync_drop(d, pb);
+  pw_stream_queue_buffer(d->pipewire_video.stream, pb->buffer);
+  pb->buffer = 0;
+}
+
+// Take ownership of the buffer's sync points and wait until the producer's
+// render is complete. Returns 0 if the buffer must not be read.
+internal u32 buffer_sync_acquire(struct Data *d, struct spa_buffer *buf, u32 planes, struct PendingBuffer *pb) {
+  struct spa_meta_sync_timeline *timeline = spa_buffer_find_meta_data(buf, SPA_META_SyncTimeline, sizeof(*timeline));
+  if (timeline == 0 || buf->n_datas < planes + 2 || buf->datas[planes].type != SPA_DATA_SyncObj || buf->datas[planes + 1].type != SPA_DATA_SyncObj) {
+    return 1;
+  }
+
+  pb->acquire_fd = fcntl(buf->datas[planes].fd, F_DUPFD_CLOEXEC, 3);
+  pb->release_fd = fcntl(buf->datas[planes + 1].fd, F_DUPFD_CLOEXEC, 3);
+  if (pb->acquire_fd < 0 || pb->release_fd < 0) {
+    buffer_sync_drop(d, pb);
+    fail_stream(d, "explicit sync: could not duplicate syncobj fd");
+    return 0;
+  }
+  pb->acquire_point = timeline->acquire_point;
+  pb->release_point = timeline->release_point;
+
+  static u32 printed_sync = 0;
+  if (!printed_sync) {
+    printf("explicit sync: acquire=%llu release=%llu\n", (unsigned long long)timeline->acquire_point, (unsigned long long)timeline->release_point);
+    printed_sync = 1;
+  }
+
+  i32 drm_fd = sync_drm_fd(d, pb->acquire_fd);
+  if (drm_fd < 0) {
+    buffer_sync_drop(d, pb);
+    fail_stream(d, "explicit sync: no DRM render node for syncobj");
+    return 0;
+  }
+  return sync_wait(drm_fd, pb->acquire_fd, pb->acquire_point);
+}
+
+// Wait for the libplacebo conversion that read this frame. Its timeline
+// semaphore is the same one the encoder waits on, so once it is signalled the
+// source DMABUF read is complete and the buffer can be released.
+internal void video_frame_wait(struct Data *d, AVFrame *frame) {
+  if (frame->data[0] == 0 || d->ffmpeg_video.device_ref == 0) {
+    return;
+  }
+  AVVkFrame *vkf = (AVVkFrame *)frame->data[0];
+  if (vkf->sem[0] == VK_NULL_HANDLE || vkf->sem_value[0] == 0) {
+    return;
+  }
+  AVHWDeviceContext *device = (AVHWDeviceContext *)d->ffmpeg_video.device_ref->data;
+  AVVulkanDeviceContext *hwctx = (AVVulkanDeviceContext *)device->hwctx;
+  PFN_vkWaitSemaphores wait = (PFN_vkWaitSemaphores)hwctx->get_proc_addr(hwctx->inst, "vkWaitSemaphores");
+  if (wait == 0) {
+    return;
+  }
+  VkSemaphoreWaitInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+      .semaphoreCount = 1,
+      .pSemaphores = &vkf->sem[0],
+      .pValues = &vkf->sem_value[0],
+  };
+  wait(hwctx->act_dev, &info, UINT64_MAX);
+}
+
 // libplacebo holds a frame until the next input arrives, so the PipeWire buffer
 // must stay dequeued until the converted frame comes out of the filter.
-internal void pending_push(struct Data *d, struct pw_buffer *b) {
+internal void pending_push(struct Data *d, const struct PendingBuffer *pb) {
   u32 next = (d->pending_tail + 1) % SPA_N_ELEMENTS(d->pending_buffers);
   expect(next != d->pending_head, "pending buffer queue overflow");
-  d->pending_buffers[d->pending_tail] = b;
+  d->pending_buffers[d->pending_tail] = *pb;
   d->pending_tail = next;
 }
 
@@ -637,9 +866,9 @@ internal void pending_queue_one(struct Data *d) {
   if (d->pending_head == d->pending_tail) {
     return;
   }
-  struct pw_buffer *b = d->pending_buffers[d->pending_head];
+  struct PendingBuffer pb = d->pending_buffers[d->pending_head];
   d->pending_head = (d->pending_head + 1) % SPA_N_ELEMENTS(d->pending_buffers);
-  pw_stream_queue_buffer(d->pipewire_video.stream, b);
+  buffer_return(d, &pb);
 }
 
 internal void pending_queue_all(struct Data *d) {
@@ -729,7 +958,8 @@ internal void init_ffmpeg_video(struct FFmpegVideoData *data, u32 width, u32 hei
   data->avctx->height = (i32)height;
   data->avctx->time_base = data->time_base;
   data->avctx->pix_fmt = AV_PIX_FMT_VULKAN;
-  data->avctx->bit_rate = 10'000'000;
+  data->avctx->bit_rate = VIDEO_BITRATE;
+  data->avctx->gop_size = REPLAY_VIDEO_GOP_FRAMES;
   data->avctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
 
   data->frames_ref = av_hwframe_ctx_alloc(data->device_ref);
@@ -782,86 +1012,472 @@ internal void init_ffmpeg_video(struct FFmpegVideoData *data, u32 width, u32 hei
   init_filter_graph(data, width, height, color_space, color_range);
 }
 
-// Both streams share one muxer so timestamps are interleaved and A/V stays in a
-// single output.mkv. Codec time bases feed the muxer directly; it rescales to
-// the container time base.
-internal void write_packet(struct Data *d, AVCodecContext *avctx, AVStream *out_stream, AVPacket *pkt) {
-  av_packet_rescale_ts(pkt, avctx->time_base, out_stream->time_base);
-
-  pkt->stream_index = out_stream->index;
-
-  pthread_mutex_lock(&d->mux_mutex);
-  i32 ret = av_interleaved_write_frame(d->ofmt_ctx, pkt);
-  pthread_mutex_unlock(&d->mux_mutex);
-  if (unlikely(ret < 0)) {
-    fprintf(stderr, "ERROR: av_interleaved_write_frame: %s (pts=%ld dts=%ld duration=%ld flags=0x%x size=%d)\n", av_err2str(ret), (long)pkt->pts, (long)pkt->dts, (long)pkt->duration, pkt->flags,
-            pkt->size);
-  }
-  expect(ret >= 0);
-
-  av_packet_unref(pkt);
+internal u64 replay_record_total(u32 payload) {
+  return ((u64)sizeof(struct ReplayRecord) + payload + (REPLAY_RECORD_ALIGN - 1)) & ~((u64)REPLAY_RECORD_ALIGN - 1);
 }
 
-internal void add_output_stream(struct Data *d, AVCodecContext *avctx, AVStream **out_stream, const c8 *title, u32 is_default) {
-  AVStream *st = avformat_new_stream(d->ofmt_ctx, 0);
-  expect(st != 0);
+// 2 MiB aligned anonymous mapping. Transparent huge pages are requested with
+// madvise(); the over-map is trimmed so munmap(base, capacity) is exact.
+internal void *replay_alloc(u64 size) {
+  u64 capacity = (size + REPLAY_HUGE_PAGE - 1) & ~((u64)REPLAY_HUGE_PAGE - 1);
+  u64 total = capacity + REPLAY_HUGE_PAGE;
+  u8 *raw = mmap(0, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  expect(raw != MAP_FAILED, "mmap(replay ring)");
 
-  i32 ret = avcodec_parameters_from_context(st->codecpar, avctx);
-  expect(ret >= 0);
-
-  st->codecpar->codec_tag = 0;
-  st->time_base = avctx->time_base;
-
-  if (title != 0) {
-    av_dict_set(&st->metadata, "title", title, 0);
+  uintptr_t address = (uintptr_t)raw;
+  uintptr_t aligned = (address + REPLAY_HUGE_PAGE - 1) & ~((uintptr_t)REPLAY_HUGE_PAGE - 1);
+  u64 prefix = (u64)(aligned - address);
+  if (prefix != 0) {
+    expect(munmap(raw, prefix) == 0, "munmap(replay prefix)");
   }
-  if (is_default) {
-    st->disposition = AV_DISPOSITION_DEFAULT;
+  u64 suffix = total - prefix - capacity;
+  if (suffix != 0) {
+    expect(munmap((u8 *)aligned + capacity, suffix) == 0, "munmap(replay suffix)");
   }
 
-  *out_stream = st;
+  // THP is advisory; failure only means the pages stay 4 KiB.
+  (void)madvise((void *)aligned, capacity, MADV_HUGEPAGE);
+  return (void *)aligned;
 }
 
-internal void init_output(struct Data *d) {
-  i32 ret = avformat_alloc_output_context2(&d->ofmt_ctx, 0, 0, "output.mkv");
-  expect(ret >= 0);
-  expect(d->ofmt_ctx);
-
-  add_output_stream(d, d->ffmpeg_video.avctx, &d->ffmpeg_video.out_stream, 0, 0);
-  add_output_stream(d, d->ffmpeg_audio_mixed.avctx, &d->ffmpeg_audio_mixed.out_stream, "Mixed", 1);
-  add_output_stream(d, d->ffmpeg_audio_output.avctx, &d->ffmpeg_audio_output.out_stream, "Output", 0);
-  add_output_stream(d, d->ffmpeg_audio_input.avctx, &d->ffmpeg_audio_input.out_stream, "Input", 0);
-
-  if (!(d->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
-    ret = avio_open(&d->ofmt_ctx->pb, "output.mkv", AVIO_FLAG_WRITE);
-    expect(ret >= 0);
+internal void replay_ring_init(struct ReplayRing *r, u64 bytes, u32 keyframes) {
+  r->capacity = (bytes + REPLAY_HUGE_PAGE - 1) & ~((u64)REPLAY_HUGE_PAGE - 1);
+  r->base = replay_alloc(r->capacity);
+  r->write_pos = 0;
+  r->read_pos = 0;
+  r->keyframe_capacity = keyframes;
+  r->keyframe_head = 0;
+  r->keyframe_count = 0;
+  r->keyframes = 0;
+  if (keyframes != 0) {
+    u64 size = (u64)keyframes * sizeof(struct ReplayKeyframe);
+    r->keyframes = mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    expect(r->keyframes != MAP_FAILED, "mmap(replay keyframes)");
   }
-
-  ret = avformat_write_header(d->ofmt_ctx, 0);
-  expect(ret >= 0);
 }
 
-internal void finish_output(struct Data *d) {
-  if (d->ofmt_ctx == 0) {
+internal void replay_ring_destroy(struct ReplayRing *r) {
+  if (r->keyframes != 0) {
+    munmap(r->keyframes, (u64)r->keyframe_capacity * sizeof(struct ReplayKeyframe));
+  }
+  if (r->base != 0) {
+    munmap(r->base, r->capacity);
+  }
+  memset(r, 0, sizeof(*r));
+}
+
+internal void replay_ring_reset(struct ReplayRing *r) {
+  r->write_pos = 0;
+  r->read_pos = 0;
+  r->keyframe_head = 0;
+  r->keyframe_count = 0;
+}
+
+// Records fit before the wrap by construction, but headers and the keyframe
+// list are still accessed through these to keep the bounds handling in one
+// place.
+internal void replay_ring_store(struct ReplayRing *r, u64 pos, const void *src, u64 n) {
+  u64 offset = pos % r->capacity;
+  u64 first = r->capacity - offset;
+  if (first > n) {
+    first = n;
+  }
+  memcpy(r->base + offset, src, first);
+  if (n > first) {
+    memcpy(r->base, (const u8 *)src + first, n - first);
+  }
+}
+
+internal void replay_ring_load(const struct ReplayRing *r, u64 pos, void *dst, u64 n) {
+  u64 offset = pos % r->capacity;
+  u64 first = r->capacity - offset;
+  if (first > n) {
+    first = n;
+  }
+  memcpy(dst, r->base + offset, first);
+  if (n > first) {
+    memcpy((u8 *)dst + first, r->base, n - first);
+  }
+}
+
+internal void replay_keyframe_prune(struct ReplayRing *r) {
+  while (r->keyframe_count != 0 && r->keyframes[r->keyframe_head].pos < r->read_pos) {
+    r->keyframe_head = (r->keyframe_head + 1) % r->keyframe_capacity;
+    r->keyframe_count--;
+  }
+}
+
+internal void replay_keyframe_add(struct ReplayRing *r, u64 pos, i64 pts, i64 dts) {
+  if (r->keyframe_capacity == 0) {
+    return;
+  }
+  if (r->keyframe_count == r->keyframe_capacity) {
+    r->keyframe_head = (r->keyframe_head + 1) % r->keyframe_capacity;
+    r->keyframe_count--;
+  }
+  u32 index = (r->keyframe_head + r->keyframe_count) % r->keyframe_capacity;
+  r->keyframes[index].pos = pos;
+  r->keyframes[index].pts = pts;
+  r->keyframes[index].dts = dts;
+  r->keyframe_count++;
+}
+
+internal void replay_ring_evict(struct ReplayRing *r) {
+  if (r->read_pos == r->write_pos) {
+    return;
+  }
+  struct ReplayRecord header;
+  replay_ring_load(r, r->read_pos, &header, sizeof(header));
+  u64 total = replay_record_total(header.size);
+  if (unlikely(total == 0 || total > r->capacity)) {
+    // Corrupt bookkeeping: drop everything rather than spin forever.
+    r->read_pos = r->write_pos;
+    r->keyframe_head = 0;
+    r->keyframe_count = 0;
+    return;
+  }
+  r->read_pos += total;
+  replay_keyframe_prune(r);
+}
+
+internal void replay_ring_append(struct ReplayRing *r, AVPacket *pkt) {
+  u64 need = replay_record_total((u32)pkt->size);
+  if (unlikely(need > r->capacity)) {
+    fprintf(stderr, "ERROR: encoded packet of %d bytes exceeds the replay ring (%lu bytes), dropping it\n", pkt->size, (unsigned long)r->capacity);
+    av_packet_unref(pkt);
     return;
   }
 
-  av_write_trailer(d->ofmt_ctx);
-  if (!(d->ofmt_ctx->oformat->flags & AVFMT_NOFILE)) {
-    avio_closep(&d->ofmt_ctx->pb);
+  u64 offset = r->write_pos % r->capacity;
+  u64 pad = 0;
+  if (offset != 0 && r->capacity - offset < need) {
+    pad = r->capacity - offset;
   }
 
-  avformat_free_context(d->ofmt_ctx);
-  d->ofmt_ctx = 0;
+  if (unlikely(pad + need > r->capacity)) {
+    // The record would have to overlap its own pad. Empty the ring and restart
+    // at offset zero.
+    while (r->read_pos != r->write_pos) {
+      replay_ring_evict(r);
+    }
+    r->read_pos = 0;
+    r->write_pos = 0;
+    pad = 0;
+  }
+
+  while (r->capacity - (r->write_pos - r->read_pos) < pad + need) {
+    replay_ring_evict(r);
+  }
+
+  if (pad != 0) {
+    struct ReplayRecord header = {
+        .size = (u32)(pad - sizeof(struct ReplayRecord)),
+        .flags = REPLAY_RECORD_PAD,
+        .pts = 0,
+        .dts = 0,
+        .duration = 0,
+    };
+    replay_ring_store(r, r->write_pos, &header, sizeof(header));
+    r->write_pos += pad;
+  }
+
+  u64 pos = r->write_pos;
+  struct ReplayRecord header = {
+      .size = (u32)pkt->size,
+      .flags = (u32)pkt->flags,
+      .pts = pkt->pts,
+      .dts = pkt->dts,
+      .duration = pkt->duration,
+  };
+  replay_ring_store(r, pos, &header, sizeof(header));
+  replay_ring_store(r, pos + sizeof(header), pkt->data, (u64)pkt->size);
+  r->write_pos += need;
+
+  if (r->keyframe_capacity != 0 && (pkt->flags & AV_PKT_FLAG_KEY) != 0) {
+    replay_keyframe_add(r, pos, pkt->pts, pkt->dts);
+  }
+
+  replay_keyframe_prune(r);
+  av_packet_unref(pkt);
+}
+
+internal AVCodecContext *replay_avctx(struct Data *d, u32 stream) {
+  switch (stream) {
+  case REPLAY_STREAM_VIDEO:
+    return d->ffmpeg_video.avctx;
+  case REPLAY_STREAM_MIXED:
+    return d->ffmpeg_audio_mixed.avctx;
+  case REPLAY_STREAM_OUTPUT:
+    return d->ffmpeg_audio_output.avctx;
+  case REPLAY_STREAM_INPUT:
+    return d->ffmpeg_audio_input.avctx;
+  default:
+    return 0;
+  }
+}
+
+// The oldest retained record that is not a pad, together with its position.
+internal u32 replay_ring_oldest(const struct ReplayRing *r, struct ReplayRecord *header, u64 *pos) {
+  u64 at = r->read_pos;
+  while (at != r->write_pos) {
+    replay_ring_load(r, at, header, sizeof(*header));
+    u64 total = replay_record_total(header->size);
+    if (unlikely(total == 0 || total > r->capacity)) {
+      return 0;
+    }
+    if ((header->flags & REPLAY_RECORD_PAD) == 0) {
+      *pos = at;
+      return 1;
+    }
+    at += total;
+  }
+  return 0;
+}
+
+struct ReplayCursor {
+  struct ReplayRing *ring;
+  AVCodecContext *avctx;
+  AVStream *out_stream;
+  AVPacket *pkt;
+  i64 base;
+  u64 pos;
+  u64 next_pos;
+  u32 has_packet;
+};
+
+internal u32 replay_cursor_peek(struct ReplayCursor *c) {
+  struct ReplayRing *r = c->ring;
+  while (c->pos != r->write_pos) {
+    struct ReplayRecord header;
+    replay_ring_load(r, c->pos, &header, sizeof(header));
+    u64 total = replay_record_total(header.size);
+    if (unlikely(total == 0 || total > r->capacity)) {
+      c->pos = r->write_pos;
+      break;
+    }
+    if ((header.flags & REPLAY_RECORD_PAD) != 0 || header.dts < c->base) {
+      c->pos += total;
+      continue;
+    }
+
+    i32 ret = av_new_packet(c->pkt, (i32)header.size);
+    expect(ret == 0, "av_new_packet(replay)");
+    replay_ring_load(r, c->pos + sizeof(header), c->pkt->data, (u64)header.size);
+    c->pkt->pts = header.pts - c->base;
+    c->pkt->dts = header.dts - c->base;
+    c->pkt->duration = header.duration;
+    c->pkt->flags = (i32)(header.flags & ~REPLAY_RECORD_PAD);
+    c->pkt->stream_index = c->out_stream->index;
+    c->next_pos = c->pos + total;
+    c->has_packet = 1;
+    return 1;
+  }
+  c->has_packet = 0;
+  return 0;
+}
+
+internal void replay_cursor_advance(struct ReplayCursor *c) {
+  // av_interleaved_write_frame() moves the packet reference into its internal
+  // queue, so pkt->size is no longer valid here.
+  c->pos = c->next_pos;
+  av_packet_unref(c->pkt);
+  c->has_packet = 0;
+}
+
+internal i64 replay_ts_to_ns(i64 ts, AVRational time_base) {
+  return av_rescale_q(ts, time_base, (AVRational){1, 1'000'000'000});
+}
+
+internal void replay_init(struct Data *d) {
+  replay_ring_init(&d->replay[REPLAY_STREAM_VIDEO], (u64)RING_BUFFER_VIDEO_SIZE << 20, RING_BUFFER_VIDEO_KEYFRAME_COUNT);
+  replay_ring_init(&d->replay[REPLAY_STREAM_MIXED], (u64)RING_BUFFER_MIXED_AUDIO_SIZE << 20, 0);
+  replay_ring_init(&d->replay[REPLAY_STREAM_OUTPUT], (u64)RING_BUFFER_OUTPUT_AUDIO_SIZE << 20, 0);
+  replay_ring_init(&d->replay[REPLAY_STREAM_INPUT], (u64)RING_BUFFER_INPUT_AUDIO_SIZE << 20, 0);
+  atomic_store(&d->replay_ready, 1);
+}
+
+internal void replay_destroy(struct Data *d) {
+  for (u32 i = 0; i < REPLAY_STREAM_COUNT; i++) {
+    replay_ring_destroy(&d->replay[i]);
+  }
+  atomic_store(&d->replay_ready, 0);
+}
+
+// Flush the rings to a single mkv. The caller must keep both the video and the
+// audio producers from writing while this runs.
+internal void replay_save(struct Data *d) {
+  if (atomic_load(&d->replay_ready) == 0) {
+    return;
+  }
+
+  struct ReplayRing *video = &d->replay[REPLAY_STREAM_VIDEO];
+  AVCodecContext *video_avctx = d->ffmpeg_video.avctx;
+  if (video_avctx == 0 || video->keyframe_count == 0) {
+    fprintf(stderr, "ERROR: no keyframe in the video ring yet, not saving\n");
+    return;
+  }
+
+  // Pick a common origin: the latest of each stream's earliest retained
+  // timestamp, then the first keyframe at or after it so video is decodable.
+  i64 origin_ns = replay_ts_to_ns(video->keyframes[video->keyframe_head].dts, video_avctx->time_base);
+  for (u32 i = REPLAY_STREAM_MIXED; i < REPLAY_STREAM_COUNT; i++) {
+    struct ReplayRecord header;
+    u64 pos;
+    AVCodecContext *avctx = replay_avctx(d, i);
+    if (avctx == 0 || !replay_ring_oldest(&d->replay[i], &header, &pos)) {
+      fprintf(stderr, "ERROR: no retained data for replay stream %u, not saving\n", i);
+      return;
+    }
+    i64 ns = replay_ts_to_ns(header.dts, avctx->time_base);
+    if (ns > origin_ns) {
+      origin_ns = ns;
+    }
+  }
+
+  struct ReplayKeyframe *chosen = 0;
+  for (u32 i = 0; i < video->keyframe_count; i++) {
+    struct ReplayKeyframe *keyframe = &video->keyframes[(video->keyframe_head + i) % video->keyframe_capacity];
+    i64 ns = replay_ts_to_ns(keyframe->dts, video_avctx->time_base);
+    if (ns >= origin_ns) {
+      chosen = keyframe;
+      origin_ns = ns;
+      break;
+    }
+  }
+  if (chosen == 0) {
+    fprintf(stderr, "ERROR: no keyframe at the common replay origin, not saving\n");
+    return;
+  }
+  i64 video_base = chosen->dts;
+
+  c8 path[PATH_MAX];
+  struct timespec wall;
+  clock_gettime(CLOCK_REALTIME, &wall);
+  struct tm local;
+  localtime_r(&wall.tv_sec, &local);
+  c8 stamp[32];
+  strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+  snprintf(path, sizeof(path), REPLAY_OUTPUT_PREFIX "%s-%03ld.mkv", stamp, wall.tv_nsec / 1'000'000);
+
+  const c8 *titles[REPLAY_STREAM_COUNT] = {0, "Mixed", "Output", "Input"};
+  const u32 defaults[REPLAY_STREAM_COUNT] = {0, 1, 0, 0};
+
+  AVFormatContext *ofmt = 0;
+  AVStream *streams[REPLAY_STREAM_COUNT] = {0};
+  struct ReplayCursor cursors[REPLAY_STREAM_COUNT] = {0};
+  u32 success = 0;
+  u32 written = 0;
+  i32 ret = avformat_alloc_output_context2(&ofmt, 0, 0, path);
+  if (ret < 0 || ofmt == 0) {
+    fprintf(stderr, "ERROR: avformat_alloc_output_context2(%s): %s\n", path, av_err2str(ret));
+    return;
+  }
+
+  for (u32 i = 0; i < REPLAY_STREAM_COUNT; i++) {
+    AVCodecContext *avctx = replay_avctx(d, i);
+    expect(avctx != 0);
+    AVStream *st = avformat_new_stream(ofmt, 0);
+    expect(st != 0);
+    ret = avcodec_parameters_from_context(st->codecpar, avctx);
+    expect(ret >= 0, "avcodec_parameters_from_context");
+    st->codecpar->codec_tag = 0;
+    st->time_base = avctx->time_base;
+    if (titles[i] != 0) {
+      av_dict_set(&st->metadata, "title", titles[i], 0);
+    }
+    if (defaults[i]) {
+      st->disposition = AV_DISPOSITION_DEFAULT;
+    }
+    streams[i] = st;
+  }
+
+  if (!(ofmt->oformat->flags & AVFMT_NOFILE)) {
+    ret = avio_open(&ofmt->pb, path, AVIO_FLAG_WRITE);
+    if (ret < 0) {
+      fprintf(stderr, "ERROR: avio_open(%s): %s\n", path, av_err2str(ret));
+      goto cleanup;
+    }
+  }
+  ret = avformat_write_header(ofmt, 0);
+  if (ret < 0) {
+    fprintf(stderr, "ERROR: avformat_write_header(%s): %s\n", path, av_err2str(ret));
+    goto cleanup;
+  }
+
+  for (u32 i = 0; i < REPLAY_STREAM_COUNT; i++) {
+    AVCodecContext *avctx = replay_avctx(d, i);
+    cursors[i].ring = &d->replay[i];
+    cursors[i].avctx = avctx;
+    cursors[i].out_stream = streams[i];
+    cursors[i].pkt = av_packet_alloc();
+    expect(cursors[i].pkt != 0);
+    cursors[i].pos = d->replay[i].read_pos;
+    cursors[i].base = i == REPLAY_STREAM_VIDEO ? video_base : av_rescale_q_rnd(origin_ns, (AVRational){1, 1'000'000'000}, avctx->time_base, AV_ROUND_DOWN);
+  }
+
+  while (1) {
+    i32 best = -1;
+    for (u32 i = 0; i < REPLAY_STREAM_COUNT; i++) {
+      if (cursors[i].has_packet == 0) {
+        replay_cursor_peek(&cursors[i]);
+      }
+      if (cursors[i].has_packet == 0) {
+        continue;
+      }
+      if (best < 0 || av_compare_ts(cursors[i].pkt->dts, cursors[i].avctx->time_base, cursors[best].pkt->dts, cursors[best].avctx->time_base) < 0) {
+        best = (i32)i;
+      }
+    }
+    if (best < 0) {
+      break;
+    }
+
+    // The muxer may choose a container time base after the header, so rescale
+    // from the encoder time base into the stream's final time base.
+    av_packet_rescale_ts(cursors[best].pkt, cursors[best].avctx->time_base, cursors[best].out_stream->time_base);
+    ret = av_interleaved_write_frame(ofmt, cursors[best].pkt);
+    if (unlikely(ret < 0)) {
+      fprintf(stderr, "ERROR: av_interleaved_write_frame(replay): %s\n", av_err2str(ret));
+      goto cleanup;
+    }
+    written++;
+    replay_cursor_advance(&cursors[best]);
+  }
+
+  ret = av_write_trailer(ofmt);
+  if (ret < 0) {
+    fprintf(stderr, "ERROR: av_write_trailer(replay): %s\n", av_err2str(ret));
+    goto cleanup;
+  }
+  success = 1;
+
+cleanup:
+  for (u32 i = 0; i < REPLAY_STREAM_COUNT; i++) {
+    av_packet_free(&cursors[i].pkt);
+  }
+  if (ofmt->pb != 0) {
+    avio_closep(&ofmt->pb);
+  }
+  avformat_free_context(ofmt);
+
+  if (success) {
+    for (u32 i = 0; i < REPLAY_STREAM_COUNT; i++) {
+      replay_ring_reset(&d->replay[i]);
+    }
+    printf("Saved replay to %s (%u packets)\n", path, written);
+  } else {
+    unlink(path);
+    fprintf(stderr, "ERROR: failed to save replay to %s, buffer kept\n", path);
+  }
 }
 
 internal void write_video_packet(struct Data *d) {
   struct FFmpegVideoData *ff = &d->ffmpeg_video;
-  write_packet(d, ff->avctx, ff->out_stream, ff->pkt);
+  replay_ring_append(&d->replay[REPLAY_STREAM_VIDEO], ff->pkt);
 }
 
 internal void write_audio_packet(struct Data *d, struct FFmpegAudioData *ff) {
-  write_packet(d, ff->avctx, ff->out_stream, ff->pkt);
+  replay_ring_append(&d->replay[ff->replay_stream], ff->pkt);
 }
 
 internal void drain_audio_packets(struct Data *d, struct FFmpegAudioData *ff) {
@@ -1010,7 +1626,7 @@ internal void init_audio_limiter(struct AudioLimiter *lim, i32 frame_size) {
   ret = avfilter_init_str(limiter_ctx, 0);
   expect(ret >= 0, "avfilter_init_str(alimiter)");
 
-  ret = avfilter_graph_create_filter(&lim->buffersink_ctx, buffersink, "out", "sample_formats=flt:samplerates=48000:channel_layouts=stereo", 0, lim->graph);
+  ret = avfilter_graph_create_filter(&lim->buffersink_ctx, buffersink, "out", "sample_formats=flt:samplerates=" STRINGIFY(AUDIO_SAMPLE_RATE) ":channel_layouts=stereo", 0, lim->graph);
   expect(ret >= 0, "avfilter_graph_create_filter(abuffersink)");
 
   ret = avfilter_link(lim->buffersrc_ctx, 0, limiter_ctx, 0);
@@ -1262,7 +1878,8 @@ internal void on_param_changed_video(void *userdata, u32 id, const struct spa_po
   printf("got video format:\n");
   printf("  format: %d (%s)\n", d->pipewire_video.format.info.raw.format, spa_debug_type_find_name(spa_type_video_format, d->pipewire_video.format.info.raw.format));
   printf("  size: %dx%d\n", d->pipewire_video.format.info.raw.size.width, d->pipewire_video.format.info.raw.size.height);
-  printf("  framerate: %d/%d\n", d->pipewire_video.format.info.raw.framerate.num, d->pipewire_video.format.info.raw.framerate.denom);
+  printf("  framerate: %d/%d max: %d/%d\n", d->pipewire_video.format.info.raw.framerate.num, d->pipewire_video.format.info.raw.framerate.denom, d->pipewire_video.format.info.raw.max_framerate.num,
+         d->pipewire_video.format.info.raw.max_framerate.denom);
   printf("  modifier: 0x%lx\n", (u64)d->pipewire_video.format.info.raw.modifier);
 
   if (spa_pod_find_prop(param, NULL, SPA_FORMAT_VIDEO_modifier) == 0) {
@@ -1309,12 +1926,24 @@ internal void on_param_changed_video(void *userdata, u32 id, const struct spa_po
   d->color_space = color_space_from_spa(d->pipewire_video.format.info.raw.color_matrix);
   d->color_range = color_range_from_spa(d->pipewire_video.format.info.raw.color_range);
 
-  u8 buffer[256];
-  struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+  struct spa_pod_dynamic_builder b;
+  spa_pod_dynamic_builder_init(&b, 0, 0, 512);
+  struct spa_pod_frame frame;
   const struct spa_pod *params[1];
-  params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers, SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf));
-  ret = pw_stream_update_params(d->pipewire_video.stream, params, 1);
+  u32 num_params = 0;
+
+  spa_pod_builder_push_object(&b.b, &frame, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+  spa_pod_builder_add(&b.b, SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf), 0);
+  // Ask the producer for explicit-sync buffers. Without this the compositor
+  // falls back to implicit dma-buf fences, which couple its render timing to
+  // this process.
+  spa_pod_builder_prop(&b.b, SPA_PARAM_BUFFERS_metaType, SPA_POD_PROP_FLAG_MANDATORY);
+  spa_pod_builder_int(&b.b, 1 << SPA_META_SyncTimeline);
+  params[num_params++] = spa_pod_builder_pop(&b.b, &frame);
+
+  ret = pw_stream_update_params(d->pipewire_video.stream, params, num_params);
   expect(ret == 0, "pw_stream_update_params");
+  spa_pod_dynamic_builder_clean(&b);
 
   d->pipewire_video.format_negotiated = 1;
   puts("format fixated, requesting DMABUF buffers");
@@ -1323,26 +1952,35 @@ internal void on_param_changed_video(void *userdata, u32 id, const struct spa_po
 
 internal void on_process_video(void *userdata) {
   struct Data *d = userdata;
-  struct pw_buffer *b;
-  struct spa_buffer *buf;
-
-  b = pw_stream_dequeue_buffer(d->pipewire_video.stream);
+  struct pw_buffer *b = pw_stream_dequeue_buffer(d->pipewire_video.stream);
   if (unlikely(b == 0)) {
     pw_log_warn("out of buffers: %m");
     return;
   }
 
-  if (unlikely(d->ffmpeg_video.avctx == 0)) {
-    pw_stream_queue_buffer(d->pipewire_video.stream, b);
+  struct spa_buffer *buf = b->buffer;
+  u32 planes = 0;
+  while (planes < buf->n_datas && buf->datas[planes].type == SPA_DATA_DmaBuf) {
+    planes++;
+  }
+
+  struct PendingBuffer pb = {.buffer = b, .acquire_fd = -1, .release_fd = -1};
+  if (unlikely(!buffer_sync_acquire(d, buf, planes, &pb))) {
+    // The producer's render has not completed; never read the DMABUF in that
+    // case. Returning the buffer signals the release point so it can be reused.
+    buffer_return(d, &pb);
     return;
   }
 
-  buf = b->buffer;
+  if (unlikely(d->ffmpeg_video.avctx == 0)) {
+    buffer_return(d, &pb);
+    return;
+  }
 
   struct spa_meta_header *h = spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*h));
   if (unlikely(h == 0)) {
     fail_stream(d, "video buffer is missing SPA_META_Header");
-    pw_stream_queue_buffer(d->pipewire_video.stream, b);
+    buffer_return(d, &pb);
     return;
   }
 
@@ -1353,18 +1991,14 @@ internal void on_process_video(void *userdata) {
   // buffers); this path only waits for it.
   i64 start = atomic_load(&d->start_ns);
   if (start == -1 || h->pts < start) {
-    pw_stream_queue_buffer(d->pipewire_video.stream, b);
+    buffer_return(d, &pb);
     return;
   }
   i64 pts = (h->pts - start) / 6945795;
 
-  u32 planes = 0;
-  while (planes < buf->n_datas && buf->datas[planes].type == SPA_DATA_DmaBuf) {
-    planes++;
-  }
   if (unlikely(planes != 1)) {
     fail_stream(d, "unexpected DMABUF plane count for BGRA/BGRx");
-    pw_stream_queue_buffer(d->pipewire_video.stream, b);
+    buffer_return(d, &pb);
     return;
   }
 
@@ -1412,10 +2046,10 @@ internal void on_process_video(void *userdata) {
   av_frame_unref(ff->drm_frame);
   if (unlikely(ret < 0)) {
     fprintf(stderr, "ERROR: av_buffersrc_add_frame_flags: %s\n", av_err2str(ret));
-    pw_stream_queue_buffer(d->pipewire_video.stream, b);
+    buffer_return(d, &pb);
     return;
   }
-  pending_push(d, b);
+  pending_push(d, &pb);
 
   while (1) {
     ret = av_buffersink_get_frame(ff->buffersink_ctx, ff->nv12_frame);
@@ -1426,6 +2060,11 @@ internal void on_process_video(void *userdata) {
       fprintf(stderr, "ERROR: av_buffersink_get_frame: %s\n", av_err2str(ret));
       break;
     }
+
+    // The converted frame's timeline semaphore is signalled once the
+    // libplacebo render has read the capture DMABUF on the GPU, so it is safe
+    // to release the oldest pending buffer after this point.
+    video_frame_wait(d, ff->nv12_frame);
 
     while ((ret = avcodec_send_frame(ff->avctx, ff->nv12_frame)) == AVERROR(EAGAIN)) {
       while (avcodec_receive_packet(ff->avctx, ff->pkt) == 0) {
@@ -1508,7 +2147,7 @@ internal void setup_pipewire_video(struct Data *data) {
     struct spa_pod_dynamic_builder b;
     spa_pod_dynamic_builder_init(&b, 0, 0, 4096);
 
-    const struct spa_pod *params[3];
+    const struct spa_pod *params[4];
     u32 num_params = 0;
 
     struct spa_pod_frame frames[2];
@@ -1521,8 +2160,9 @@ internal void setup_pipewire_video(struct Data *data) {
     }
     spa_pod_builder_pop(&b.b, &frames[1]);
     spa_pod_builder_add(&b.b, SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_BGRA), SPA_FORMAT_VIDEO_size,
-                        SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(1080, 1920), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(4096, 4096)), SPA_FORMAT_VIDEO_framerate,
-                        SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(0, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(60, 1)), 0);
+                        SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(1080, 1920), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(4096, 4096)), SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&SPA_FRACTION(0, 1)),
+                        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(REPLAY_VIDEO_MAX_FRAMERATE, 1), &SPA_FRACTION(1, 1), &SPA_FRACTION(REPLAY_VIDEO_MAX_FRAMERATE, 1)),
+                        0);
     params[num_params++] = spa_pod_builder_pop(&b.b, &frames[0]);
 
     // Shared-memory fallback. If it wins, on_param_changed fails fast instead
@@ -1530,10 +2170,16 @@ internal void setup_pipewire_video(struct Data *data) {
     params[num_params++] = spa_pod_builder_add_object(&b.b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video), SPA_FORMAT_mediaSubtype,
                                                       SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_BGRA), SPA_FORMAT_VIDEO_size,
                                                       SPA_POD_CHOICE_RANGE_Rectangle(&SPA_RECTANGLE(1080, 1920), &SPA_RECTANGLE(1, 1), &SPA_RECTANGLE(4096, 4096)), SPA_FORMAT_VIDEO_framerate,
-                                                      SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(0, 1), &SPA_FRACTION(0, 1), &SPA_FRACTION(60, 1)));
+                                                      SPA_POD_Fraction(&SPA_FRACTION(0, 1)), SPA_FORMAT_VIDEO_maxFramerate,
+                                                      SPA_POD_CHOICE_RANGE_Fraction(&SPA_FRACTION(REPLAY_VIDEO_MAX_FRAMERATE, 1), &SPA_FRACTION(1, 1), &SPA_FRACTION(REPLAY_VIDEO_MAX_FRAMERATE, 1)));
 
     params[num_params++] =
         spa_pod_builder_add_object(&b.b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header), SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
+
+    // Declare support for explicit sync; the compositor then attaches a DRM
+    // syncobj timeline to every buffer instead of relying on implicit fences.
+    params[num_params++] = spa_pod_builder_add_object(&b.b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta, SPA_PARAM_META_type, SPA_POD_Id(SPA_META_SyncTimeline), SPA_PARAM_META_size,
+                                                      SPA_POD_Int(sizeof(struct spa_meta_sync_timeline)));
 
     ret = pw_stream_connect(data->pipewire_video.stream, PW_DIRECTION_INPUT, PW_ID_ANY, (enum pw_stream_flags)PW_STREAM_FLAG_AUTOCONNECT, params, num_params);
     expect(ret == 0);
@@ -1684,7 +2330,7 @@ internal void init_ffmpeg_audio(struct FFmpegAudioData *data, u32 sample_rate) {
   expect(data->avctx != 0, "avcodec_alloc_context3");
   data->avctx->sample_fmt = AV_SAMPLE_FMT_FLT;
   data->avctx->sample_rate = (i32)sample_rate;
-  data->avctx->bit_rate = 96'000;
+  data->avctx->bit_rate = AUDIO_BITRATE;
   av_channel_layout_default(&data->avctx->ch_layout, AUDIO_CHANNELS);
   AVDictionary *opts = NULL;
   // "application" can be "voip", "audio", or "lowdelay"
@@ -1729,6 +2375,26 @@ internal void signal_handler(void *userdata, i32 signal) {
   pw_loop_invoke(pw_main_loop_get_loop(d->loop), do_quit, SPA_ID_INVALID, NULL, 0, 0, d);
 }
 
+// The video producer runs on this same main loop, so only the audio thread has
+// to be frozen while the rings are read.
+internal void replay_signal_handler(void *userdata, i32 signal) {
+  (void)signal;
+  struct Data *d = (struct Data *)userdata;
+  if (atomic_load(&d->audio_active) == 0) {
+    return;
+  }
+
+  u32 locked = 0;
+  if (d->audio_thread_loop_running) {
+    pw_thread_loop_lock(d->audio_core.thread_loop);
+    locked = 1;
+  }
+  replay_save(d);
+  if (locked) {
+    pw_thread_loop_unlock(d->audio_core.thread_loop);
+  }
+}
+
 internal void audio_watchdog(void *userdata, u64 expirations) {
   (void)expirations;
   struct Data *d = (struct Data *)userdata;
@@ -1766,17 +2432,20 @@ int main(int argc, char *argv[]) {
   sigaddset(&stop_signals, SIGINT);
   sigaddset(&stop_signals, SIGHUP);
   sigaddset(&stop_signals, SIGTERM);
+  sigaddset(&stop_signals, SIGUSR1);
   pthread_sigmask(SIG_BLOCK, &stop_signals, NULL);
 
   struct Data data = {0};
   data.start_ns = -1;
   data.video_first_ns = -1;
-  pthread_mutex_init(&data.mux_mutex, 0);
+  data.sync_drm_fd = -1;
 
   pw_init(&argc, &argv);
 
   data.loop = pw_main_loop_new(0);
   expect(data.loop != 0);
+
+  replay_init(&data);
 
   setup_pipewire_video(&data);
   setup_pipewire_audio_core(&data);
@@ -1784,6 +2453,9 @@ int main(int argc, char *argv[]) {
   setup_pipewire_audio(&data, &data.audio_output, "instant-replay-output", TARGET_OUTPUT_NODE, 1);
   data.audio_input.stem = &data.ffmpeg_audio_input;
   setup_pipewire_audio(&data, &data.audio_input, "instant-replay-input", TARGET_INPUT_NODE, 0);
+  data.ffmpeg_audio_mixed.replay_stream = REPLAY_STREAM_MIXED;
+  data.ffmpeg_audio_output.replay_stream = REPLAY_STREAM_OUTPUT;
+  data.ffmpeg_audio_input.replay_stream = REPLAY_STREAM_INPUT;
 
   atomic_store(&data.watchdog_start_ns, monotonic_ns());
   data.watchdog = pw_loop_add_timer(pw_main_loop_get_loop(data.loop), audio_watchdog, &data);
@@ -1794,6 +2466,7 @@ int main(int argc, char *argv[]) {
   pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGINT, signal_handler, &data);
   pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGHUP, signal_handler, &data);
   pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGTERM, signal_handler, &data);
+  pw_loop_add_signal(pw_main_loop_get_loop(data.loop), SIGUSR1, replay_signal_handler, &data);
 
   // TODO: ways to close: signals, wayland close, org.freedesktop.portal.Session::Closed,
   // org.freedesktop.portal.Session.Close
@@ -1805,14 +2478,13 @@ int main(int argc, char *argv[]) {
 
   init_ffmpeg_video(&data.ffmpeg_video, data.pipewire_video.width, data.pipewire_video.height, data.capture_format, data.color_space, data.color_range);
 
-  // Hold the audio thread lock while creating the encoders/limiter/muxer so no
-  // audio process callback can observe a half-initialized state.
+  // Hold the audio thread lock while creating the encoders/limiter so no audio
+  // process callback can observe a half-initialized state.
   pw_thread_loop_lock(data.audio_core.thread_loop);
   init_ffmpeg_audio(&data.ffmpeg_audio_mixed, atomic_load(&data.audio_output.pw.rate));
   init_ffmpeg_audio(&data.ffmpeg_audio_output, atomic_load(&data.audio_output.pw.rate));
   init_ffmpeg_audio(&data.ffmpeg_audio_input, atomic_load(&data.audio_input.pw.rate));
   init_audio_limiter(&data.audio_limiter, data.ffmpeg_audio_mixed.avctx->frame_size);
-  init_output(&data);
   atomic_store(&data.watchdog_start_ns, monotonic_ns());
   atomic_store(&data.audio_active, 1);
   pw_thread_loop_unlock(data.audio_core.thread_loop);
@@ -1827,11 +2499,11 @@ int main(int argc, char *argv[]) {
           write_video_packet(&data);
         }
       }
+      video_frame_wait(&data, data.ffmpeg_video.nv12_frame);
       av_frame_unref(data.ffmpeg_video.nv12_frame);
       pending_queue_one(&data);
     }
     pending_queue_all(&data);
-
     while ((ret = avcodec_send_frame(data.ffmpeg_video.avctx, NULL)) == AVERROR(EAGAIN)) {
       while (avcodec_receive_packet(data.ffmpeg_video.avctx, data.ffmpeg_video.pkt) == 0) {
         write_video_packet(&data);
@@ -1853,7 +2525,6 @@ int main(int argc, char *argv[]) {
     flush_audio(&data, &data.ffmpeg_audio_output);
     flush_audio(&data, &data.ffmpeg_audio_input);
   }
-  finish_output(&data);
 
 cleanup:
   if (data.audio_thread_loop_running) {
@@ -1879,15 +2550,13 @@ cleanup:
   free_ffmpeg_audio(&data.ffmpeg_audio_output);
   free_ffmpeg_audio(&data.ffmpeg_audio_input);
 
-  if (data.ofmt_ctx != 0) {
-    if (data.ofmt_ctx->pb != 0) {
-      avio_closep(&data.ofmt_ctx->pb);
-    }
-    avformat_free_context(data.ofmt_ctx);
-    data.ofmt_ctx = 0;
-  }
+  replay_destroy(&data);
 
   pending_queue_all(&data);
+  if (data.sync_drm_fd >= 0) {
+    close(data.sync_drm_fd);
+    data.sync_drm_fd = -1;
+  }
   pw_stream_destroy(data.pipewire_video.stream);
   if (data.audio_core.thread_loop != 0) {
     pw_stream_destroy(data.audio_output.pw.stream);
@@ -1916,7 +2585,6 @@ cleanup:
     pw_thread_loop_destroy(data.audio_core.thread_loop);
   }
   pw_main_loop_destroy(data.loop);
-  pthread_mutex_destroy(&data.mux_mutex);
 
   sd_bus_flush_close_unref(data.pipewire_video.bus);
   return data.failed != 0 ? 1 : 0;
