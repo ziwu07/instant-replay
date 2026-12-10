@@ -1,5 +1,6 @@
 #define _DEFAULT_SOURCE 1
 #define _POSIX_C_SOURCE 202405L
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
@@ -44,24 +45,7 @@
 #include <libdrm/drm_fourcc.h>
 
 #include "instant-replay-common.h"
-
-#define DESTINATION "org.freedesktop.portal.Desktop"
-#define PATH "/org/freedesktop/portal/desktop"
-#define INTERFACE "org.freedesktop.portal.ScreenCast"
-#define CREATE_SESSION_TOKEN "session_token"
-#define SELECT_SOURCES_TOKEN "source_select_token"
-#define CAPTURE_STARTED_TOKEN "capture_token"
-#define PATH_MAX_LENGTH 128
-
-// target.object matches node.name or object.path, not node.description.
-// Descriptions: "XONAR SOUND CARD Analog Stereo" / "Easy Effects Source".
-#define TARGET_OUTPUT_NODE "alsa_output.usb-ASUSTeK_XONAR_SOUND_CARD-00.analog-stereo"
-#define TARGET_INPUT_NODE "easyeffects_source"
-#define TARGET_INPUT_NODE_VOLUME 30.0f
-
-#define AUDIO_CHANNELS 2
-#define AUDIO_SAMPLE_RATE 48000
-#define AUDIO_FRAME_BYTES (AUDIO_CHANNELS * (u32)sizeof(f32))
+#include "xdg-base-directory.h"
 
 internal u64 monotonic_ns(void) {
   struct timespec ts;
@@ -344,7 +328,9 @@ struct State {
   volatile u32 start_finished;
   volatile u32 session_created;
   volatile u32 source_selected;
+  volatile u32 restore_token_received;
   c8 session_handle[PATH_MAX_LENGTH];
+  c8 restore_token[RESTORE_TOKEN_MAX_LENGTH];
 };
 
 internal const c8 *str_end(const c8 *begin) {
@@ -360,6 +346,88 @@ internal u32 streq_reverse(const c8 *end1, const c8 *end2, u32 n) {
     }
   }
   return 1;
+}
+
+// The restore token is a credential, so keep it in the cache directory with
+// owner-only permissions.
+internal void ensure_cache_directory(void) {
+  c8 dir[PATH_MAX];
+  u32 len = get_path_xdg_cache(dir);
+  dir[len] = 0;
+  if (mkdir(dir, S_IRWXU) == 0 || errno == EEXIST) {
+    return;
+  }
+  if (errno != ENOENT) {
+    fprintf(stderr, "Warning: could not create %s: %s\n", dir, strerror(errno));
+    return;
+  }
+
+  // The cache root may not exist yet either.
+  len -= sizeof(PROJECT_PATH_NAME) - 1;
+  c8 root[PATH_MAX];
+  memcpy(root, dir, len);
+  root[len] = 0;
+  if (mkdir(root, S_IRWXU) == -1 && errno != EEXIST) {
+    fprintf(stderr, "Warning: could not create %s: %s\n", root, strerror(errno));
+    return;
+  }
+  if (mkdir(dir, S_IRWXU) == -1 && errno != EEXIST) {
+    fprintf(stderr, "Warning: could not create %s: %s\n", dir, strerror(errno));
+  }
+}
+
+internal void load_restore_token(c8 *token, u32 capacity) {
+  token[0] = 0;
+
+  c8 path[PATH_MAX];
+  get_file_path(cache, RESTORE_TOKEN_FILE, path);
+  FILE *file = fopen(path, "r");
+  if (file == 0) {
+    return;
+  }
+  u32 len = (u32)fread(token, 1, capacity - 1, file);
+  u32 truncated = len == capacity - 1 && fgetc(file) != EOF;
+  fclose(file);
+  token[len] = 0;
+  if (truncated) {
+    fprintf(stderr, "Warning: %s contains an oversized restore token, ignoring it\n", path);
+    token[0] = 0;
+    return;
+  }
+
+  while (len > 0 && (token[len - 1] == '\n' || token[len - 1] == '\r' || token[len - 1] == ' ')) {
+    token[--len] = 0;
+  }
+}
+
+internal void save_restore_token(const c8 *token) {
+  if (token[0] == 0) {
+    return;
+  }
+
+  ensure_cache_directory();
+  c8 path[PATH_MAX];
+  get_file_path(cache, RESTORE_TOKEN_FILE, path);
+  i32 fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
+  if (fd == -1) {
+    fprintf(stderr, "Warning: could not open %s: %s\n", path, strerror(errno));
+    return;
+  }
+
+  u32 len = strlen(token);
+  u32 written = 0;
+  while (written < len) {
+    i64 ret = write(fd, token + written, len - written);
+    if (ret == -1) {
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "Warning: could not write %s: %s\n", path, strerror(errno));
+      break;
+    }
+    written += (u32)ret;
+  }
+  close(fd);
 }
 
 internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
@@ -451,6 +519,12 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
         }
         ret = sd_bus_message_exit_container(m);
         expect(ret >= 0);
+      } else if (memcmp(key, "restore_token", sizeof("restore_token")) == 0 && memcmp(variant_signature, "s", sizeof("s")) == 0) {
+        const c8 *token;
+        ret = sd_bus_message_read_basic(m, 's', &token);
+        expect(ret >= 0);
+        strncpy(state->restore_token, token, sizeof(state->restore_token) - 1);
+        state->restore_token_received = 1;
       } else {
         ret = sd_bus_message_skip(m, variant_signature);
         expect(ret >= 0);
@@ -481,6 +555,8 @@ internal void screen_cast_portal(struct PipeWireVideoData *info) {
   // assert(source_types & 2);
 
   struct State state = {};
+  c8 restore_token[RESTORE_TOKEN_MAX_LENGTH];
+  load_restore_token(restore_token, sizeof(restore_token));
 
   ret = sd_bus_match_signal(info->bus, 0, 0, 0, "org.freedesktop.portal.Request", 0, request_handler, &state);
   expect(ret >= 0);
@@ -489,11 +565,21 @@ internal void screen_cast_portal(struct PipeWireVideoData *info) {
 
   call_method_screen_cast(info->bus, "CreateSession", 0, "a{sv}", 2, "handle_token", "s", CREATE_SESSION_TOKEN, "session_handle_token", "s", "capture_session_token");
   WAIT_FOR_BUS_PROCESS(info->bus, state.session_created);
-  call_method_screen_cast(info->bus, "SelectSources", 0, "oa{sv}", state.session_handle, 5, "handle_token", "s", SELECT_SOURCES_TOKEN, "types", "u", 1, "multiple", "b", 0, "cursor_mode", "u", 2,
-                          "persist_mode", "u", 0);
+  if (restore_token[0] != 0) {
+    call_method_screen_cast(info->bus, "SelectSources", 0, "oa{sv}", state.session_handle, 6, "handle_token", "s", SELECT_SOURCES_TOKEN, "types", "u", 1, "multiple", "b", 0, "cursor_mode", "u", 2,
+                            "persist_mode", "u", 2, "restore_token", "s", restore_token);
+  } else {
+    call_method_screen_cast(info->bus, "SelectSources", 0, "oa{sv}", state.session_handle, 5, "handle_token", "s", SELECT_SOURCES_TOKEN, "types", "u", 1, "multiple", "b", 0, "cursor_mode", "u", 2,
+                            "persist_mode", "u", 2);
+  }
   WAIT_FOR_BUS_PROCESS(info->bus, state.source_selected);
   call_method_screen_cast(info->bus, "Start", 0, "osa{sv}", state.session_handle, "", 1, "handle_token", "s", CAPTURE_STARTED_TOKEN);
   WAIT_FOR_BUS_PROCESS(info->bus, state.start_finished);
+  // Restore tokens are single-use; the portal hands out the token for the next
+  // run in the Start response.
+  if (state.restore_token_received) {
+    save_restore_token(state.restore_token);
+  }
   expect(state.pipewire_serial_received, "portal did not provide pipewire-serial (requires ScreenCast version 6)");
   info->pipewire_serial = state.pipewire_serial;
   sd_bus_message *reply = 0;

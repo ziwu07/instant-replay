@@ -1,10 +1,32 @@
 #pragma once
 #define _DEFAULT_SOURCE 1
 #define _POSIX_C_SOURCE 202405L
+#include <linux/limits.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#define PROJECT_PATH_NAME "/instant-replay"
+#define DESTINATION "org.freedesktop.portal.Desktop"
+#define PATH "/org/freedesktop/portal/desktop"
+#define INTERFACE "org.freedesktop.portal.ScreenCast"
+#define CREATE_SESSION_TOKEN "session_token"
+#define SELECT_SOURCES_TOKEN "source_select_token"
+#define CAPTURE_STARTED_TOKEN "capture_token"
+#define PATH_MAX_LENGTH 128
+#define RESTORE_TOKEN_FILE "restore_token"
+#define RESTORE_TOKEN_MAX_LENGTH 512
+
+// target.object matches node.name or object.path, not node.description.
+// Descriptions: "XONAR SOUND CARD Analog Stereo" / "Easy Effects Source".
+#define TARGET_OUTPUT_NODE "alsa_output.usb-ASUSTeK_XONAR_SOUND_CARD-00.analog-stereo"
+#define TARGET_INPUT_NODE "easyeffects_source"
+#define TARGET_INPUT_NODE_VOLUME 30.0f
+
+#define AUDIO_CHANNELS 2
+#define AUDIO_SAMPLE_RATE 48000
+#define AUDIO_FRAME_BYTES (AUDIO_CHANNELS * (u32)sizeof(f32))
 
 typedef int8_t i8;
 typedef uint8_t u8;
