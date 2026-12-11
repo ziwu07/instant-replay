@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -72,10 +73,6 @@ enum ReplayStream {
   REPLAY_STREAM_INPUT,
   REPLAY_STREAM_COUNT,
 };
-
-#define REPLAY_RECORD_PAD (1u << 31)
-#define REPLAY_RECORD_ALIGN 64
-#define REPLAY_HUGE_PAGE (2u * 1024u * 1024u)
 
 struct ReplayRecord {
   u32 size;
@@ -513,7 +510,7 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
   const c8 *path_end = str_end(path);
   if (streq_reverse(path_end, str_end(CREATE_SESSION_TOKEN), sizeof(CREATE_SESSION_TOKEN) - 1)) {
     ret = sd_bus_message_enter_container(m, 'a', "{sv}");
-    expect(ret >= 0);
+    expect(ret == 1);
     while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0) {
       const c8 *key;
       const c8 *value;
@@ -524,30 +521,30 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
         strncpy(state->session_handle, value, PATH_MAX_LENGTH);
         state->session_created = 1;
         ret = sd_bus_message_exit_container(m);
-        expect(ret >= 0);
+        expect(ret == 1);
       }
       ret = sd_bus_message_exit_container(m);
-      expect(ret >= 0);
+      expect(ret == 1);
     }
     ret = sd_bus_message_exit_container(m);
-    expect(ret >= 0);
+    expect(ret == 1);
   } else if (streq_reverse(path_end, str_end(SELECT_SOURCES_TOKEN), sizeof(SELECT_SOURCES_TOKEN) - 1)) {
     state->source_selected = 1;
   } else if (streq_reverse(path_end, str_end(CAPTURE_STARTED_TOKEN), sizeof(CAPTURE_STARTED_TOKEN) - 1)) {
     ret = sd_bus_message_enter_container(m, 'a', "{sv}");
-    expect(ret >= 0);
+    expect(ret == 1);
     while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0) {
       const c8 *key;
       ret = sd_bus_message_read_basic(m, 's', &key);
-      expect(ret >= 0);
+      expect(ret >= 1);
       const c8 *variant_signature;
       ret = sd_bus_message_peek_type(m, 0, &variant_signature);
       expect(ret >= 0);
       ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_VARIANT, variant_signature);
-      expect(ret >= 0);
+      expect(ret == 1);
       if (memcmp(key, "streams", sizeof("streams")) == 0 && memcmp(variant_signature, "a(ua{sv})", sizeof("a(ua{sv})")) == 0) {
         ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, "(ua{sv})");
-        expect(ret >= 0);
+        expect(ret == 1);
         while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_STRUCT, "ua{sv}")) > 0) {
           // Deprecated in version 6: targeting by node ID can misidentify a
           // reused ID. The pipewire-serial property below is authoritative.
@@ -556,20 +553,20 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
           expect(ret >= 0);
           (void)node_id;
           ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_ARRAY, "{sv}");
-          expect(ret >= 0);
+          expect(ret >= 1);
           while ((ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_DICT_ENTRY, "sv")) > 0) {
             const c8 *stream_key;
             ret = sd_bus_message_read_basic(m, 's', &stream_key);
-            expect(ret >= 0);
+            expect(ret >= 1);
             const c8 *stream_signature;
             ret = sd_bus_message_peek_type(m, 0, &stream_signature);
             expect(ret >= 0);
             ret = sd_bus_message_enter_container(m, SD_BUS_TYPE_VARIANT, stream_signature);
-            expect(ret >= 0);
+            expect(ret == 1);
             if (memcmp(stream_key, "pipewire-serial", sizeof("pipewire-serial")) == 0 && memcmp(stream_signature, "t", sizeof("t")) == 0) {
               u64 serial;
               ret = sd_bus_message_read_basic(m, 't', &serial);
-              expect(ret >= 0);
+              expect(ret >= 1);
               state->pipewire_serial = serial;
               state->pipewire_serial_received = 1;
             } else {
@@ -577,21 +574,21 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
               expect(ret >= 0);
             }
             ret = sd_bus_message_exit_container(m);
-            expect(ret >= 0);
+            expect(ret == 1);
             ret = sd_bus_message_exit_container(m);
-            expect(ret >= 0);
+            expect(ret == 1);
           }
           ret = sd_bus_message_exit_container(m);
-          expect(ret >= 0);
+          expect(ret == 1);
           ret = sd_bus_message_exit_container(m);
-          expect(ret >= 0);
+          expect(ret == 1);
         }
         ret = sd_bus_message_exit_container(m);
-        expect(ret >= 0);
+        expect(ret == 1);
       } else if (memcmp(key, "restore_token", sizeof("restore_token")) == 0 && memcmp(variant_signature, "s", sizeof("s")) == 0) {
         const c8 *token;
         ret = sd_bus_message_read_basic(m, 's', &token);
-        expect(ret >= 0);
+        expect(ret >= 1);
         strncpy(state->restore_token, token, sizeof(state->restore_token) - 1);
         state->restore_token_received = 1;
       } else {
@@ -599,12 +596,12 @@ internal i32 request_handler(sd_bus_message *m, void *userdata, sd_bus_error *re
         expect(ret >= 0);
       }
       ret = sd_bus_message_exit_container(m);
-      expect(ret >= 0);
+      expect(ret == 1);
       ret = sd_bus_message_exit_container(m);
-      expect(ret >= 0);
+      expect(ret == 1);
     }
     ret = sd_bus_message_exit_container(m);
-    expect(ret >= 0);
+    expect(ret == 1);
     state->start_finished = 1;
   } else {
     fprintf(stderr, "Error, unknown %s\n", path);
@@ -655,7 +652,7 @@ internal void screen_cast_portal(struct PipeWireVideoData *info) {
   call_method_screen_cast(info->bus, "OpenPipeWireRemote", &reply, "oa{sv}", state.session_handle, 0);
   i32 fd;
   ret = sd_bus_message_read_basic(reply, 'h', &fd);
-  expect(ret >= 0);
+  expect(ret >= 1);
   // why??
   info->fd = dup(fd);
   expect(info->fd >= 0);
@@ -912,17 +909,17 @@ internal void init_filter_graph(struct FFmpegVideoData *data, u32 width, u32 hei
   params->width = (i32)width;
   params->height = (i32)height;
   params->time_base = data->time_base;
-  params->frame_rate = av_inv_q(data->time_base);
+  // params->frame_rate = av_inv_q(data->time_base);
   params->color_space = color_space;
   params->color_range = color_range;
   params->chroma_location = AVCHROMA_LOC_CENTER;
   params->hw_frames_ctx = data->src_frames_ref;
   i32 ret = av_buffersrc_parameters_set(data->buffersrc_ctx, params);
   av_free(params);
-  expect(ret >= 0, "av_buffersrc_parameters_set");
+  expect(ret == 0, "av_buffersrc_parameters_set");
 
   ret = avfilter_init_dict(data->buffersrc_ctx, 0);
-  expect(ret >= 0, "avfilter_init_dict(buffer)");
+  expect(ret == 0, "avfilter_init_dict(buffer)");
 
   // libplacebo imports the DRM PRIME frame directly from its fourcc/modifier
   // and converts it to NV12 on the GPU. This avoids FFmpeg's DRM->Vulkan path,
@@ -931,18 +928,28 @@ internal void init_filter_graph(struct FFmpegVideoData *data, u32 width, u32 hei
   expect(data->convert_ctx != 0, "avfilter_graph_alloc_filter(libplacebo)");
   data->convert_ctx->hw_device_ctx = av_buffer_ref(data->device_ref);
   expect(data->convert_ctx->hw_device_ctx != 0);
+
+  // libplacebo compiles its passes with glslang on the first frame; that peaks
+  // around 70 MiB and leaves the freed pages in the process heap. Cache the
+  // resulting SPIR-V in the XDG cache directory so normal starts skip it.
+  ensure_cache_directory();
+  c8 shader_cache_path[PATH_MAX];
+  get_file_path(cache, "shader-", shader_cache_path);
+  ret = av_opt_set(data->convert_ctx->priv, "shader_cache", shader_cache_path, 0);
+  expect(ret == 0, "av_opt_set(shader_cache)");
+
   ret = av_opt_set_bin(data->convert_ctx->priv, "custom_shader_bin", (const u8 *)swap_red_blue_shader, sizeof(swap_red_blue_shader) - 1, 0);
-  expect(ret >= 0, "av_opt_set_bin(custom_shader_bin)");
+  expect(ret == 0, "av_opt_set_bin(custom_shader_bin)");
   ret = avfilter_init_str(data->convert_ctx, "format=nv12:range=limited");
-  expect(ret >= 0, "avfilter_init_str(libplacebo)");
+  expect(ret == 0, "avfilter_init_str(libplacebo)");
 
   ret = avfilter_graph_create_filter(&data->buffersink_ctx, buffersink, "out", "pixel_formats=vulkan", 0, data->filter_graph);
   expect(ret >= 0, "avfilter_graph_create_filter(buffersink)");
 
   ret = avfilter_link(data->buffersrc_ctx, 0, data->convert_ctx, 0);
-  expect(ret >= 0, "avfilter_link");
+  expect(ret == 0, "avfilter_link");
   ret = avfilter_link(data->convert_ctx, 0, data->buffersink_ctx, 0);
-  expect(ret >= 0, "avfilter_link");
+  expect(ret == 0, "avfilter_link");
 
   ret = avfilter_graph_config(data->filter_graph, 0);
   expect(ret >= 0, "avfilter_graph_config");
@@ -970,7 +977,7 @@ internal void init_ffmpeg_video(struct FFmpegVideoData *data, u32 width, u32 hei
   fc->sw_format = AV_PIX_FMT_NV12;
   fc->width = (i32)width;
   fc->height = (i32)height;
-  fc->initial_pool_size = 20;
+  fc->initial_pool_size = REPLAY_VIDEO_FRAME_POOL_SIZE;
   i32 ret = av_hwframe_ctx_init(data->frames_ref);
   expect(ret == 0);
 
@@ -1036,7 +1043,7 @@ internal void *replay_alloc(u64 size) {
   }
 
   // THP is advisory; failure only means the pages stay 4 KiB.
-  (void)madvise((void *)aligned, capacity, MADV_HUGEPAGE);
+  (void)madvise((void *)aligned, capacity, MADV_HUGEPAGE | MADV_SEQUENTIAL);
   return (void *)aligned;
 }
 
@@ -1573,7 +1580,7 @@ internal void flush_audio(struct Data *d, struct FFmpegAudioData *ff) {
   // padding as discard padding, so the tail is not counted as real audio.
   if (ff->started != 0 && ff->fifo_length != 0 && ff->fifo_length < (u32)frame_size) {
     i32 ret = av_frame_make_writable(ff->frame);
-    expect(ret >= 0, "av_frame_make_writable");
+    expect(ret == 0, "av_frame_make_writable");
 
     u32 n = ff->fifo_length;
     size_t bytes = (size_t)n * AUDIO_FRAME_BYTES;
@@ -1614,25 +1621,25 @@ internal void init_audio_limiter(struct AudioLimiter *lim, i32 frame_size) {
   i32 ret = av_buffersrc_parameters_set(lim->buffersrc_ctx, params);
   av_channel_layout_uninit(&params->ch_layout);
   av_free(params);
-  expect(ret >= 0, "av_buffersrc_parameters_set(abuffer)");
+  expect(ret == 0, "av_buffersrc_parameters_set(abuffer)");
 
   ret = avfilter_init_dict(lim->buffersrc_ctx, 0);
-  expect(ret >= 0, "avfilter_init_dict(abuffer)");
+  expect(ret == 0, "avfilter_init_dict(abuffer)");
 
   AVFilterContext *limiter_ctx = avfilter_graph_alloc_filter(lim->graph, limiter, "limit");
   expect(limiter_ctx != 0, "avfilter_graph_alloc_filter(alimiter)");
   ret = av_opt_set(limiter_ctx->priv, "latency", "1", 0);
-  expect(ret >= 0, "av_opt_set(alimiter)");
+  expect(ret == 0, "av_opt_set(alimiter)");
   ret = avfilter_init_str(limiter_ctx, 0);
-  expect(ret >= 0, "avfilter_init_str(alimiter)");
+  expect(ret == 0, "avfilter_init_str(alimiter)");
 
   ret = avfilter_graph_create_filter(&lim->buffersink_ctx, buffersink, "out", "sample_formats=flt:samplerates=" STRINGIFY(AUDIO_SAMPLE_RATE) ":channel_layouts=stereo", 0, lim->graph);
   expect(ret >= 0, "avfilter_graph_create_filter(abuffersink)");
 
   ret = avfilter_link(lim->buffersrc_ctx, 0, limiter_ctx, 0);
-  expect(ret >= 0, "avfilter_link");
+  expect(ret == 0, "avfilter_link");
   ret = avfilter_link(limiter_ctx, 0, lim->buffersink_ctx, 0);
-  expect(ret >= 0, "avfilter_link");
+  expect(ret == 0, "avfilter_link");
   ret = avfilter_graph_config(lim->graph, 0);
   expect(ret >= 0, "avfilter_graph_config(audio)");
 
@@ -1645,7 +1652,7 @@ internal void init_audio_limiter(struct AudioLimiter *lim, i32 frame_size) {
   av_channel_layout_default(&lim->in_frame->ch_layout, AUDIO_CHANNELS);
   lim->in_frame->nb_samples = frame_size;
   ret = av_frame_get_buffer(lim->in_frame, 0);
-  expect(ret >= 0);
+  expect(ret == 0);
 
   lim->samples_in = 0;
 }
@@ -1671,7 +1678,7 @@ internal void audio_limiter_feed_frame(struct Data *d, const f32 *output, const 
   struct AudioLimiter *lim = &d->audio_limiter;
 
   i32 ret = av_frame_make_writable(lim->in_frame);
-  expect(ret >= 0, "av_frame_make_writable(limiter)");
+  expect(ret == 0, "av_frame_make_writable(limiter)");
 
   double *dst = (double *)lim->in_frame->data[0];
   u32 count = n_frames * AUDIO_CHANNELS;
@@ -1815,7 +1822,7 @@ internal void audio_source_append(struct AudioSource *src, const u8 *data, u32 n
 
   atomic_store(&src->last_delivery_ns, monotonic_ns());
 
-  if (src->seen == 0) {
+  if (unlikely(src->seen == 0)) {
     src->seen = 1;
     atomic_store(&src->first_ns, buffer_ns);
   }
@@ -1984,17 +1991,18 @@ internal void on_process_video(void *userdata) {
     return;
   }
 
-  if (atomic_load(&d->video_first_ns) == -1) {
+  if (unlikely(atomic_load(&d->video_first_ns) == -1)) {
     atomic_store(&d->video_first_ns, h->pts);
   }
   // The start gate is completed by the audio thread (it owns the source
   // buffers); this path only waits for it.
   i64 start = atomic_load(&d->start_ns);
-  if (start == -1 || h->pts < start) {
+  if (unlikely(start == -1 || h->pts < start)) {
     buffer_return(d, &pb);
     return;
   }
-  i64 pts = (h->pts - start) / 6945795;
+  // i64 pts = (h->pts - start) / 6945795;
+  i64 pts = (h->pts - start) * 60 / SPA_NSEC_PER_SEC;
 
   if (unlikely(planes != 1)) {
     fail_stream(d, "unexpected DMABUF plane count for BGRA/BGRx");
@@ -2080,6 +2088,15 @@ internal void on_process_video(void *userdata) {
     while (avcodec_receive_packet(ff->avctx, ff->pkt) == 0) {
       write_video_packet(d);
     }
+
+    // The first frame has now completed the shader compile. Return the large
+    // transient glslang heap to the OS; it is not used for steady-state
+    // capture. This only matters on a cache miss.
+    persist u32 shader_heap_trimmed = 0;
+    if (unlikely(shader_heap_trimmed == 0)) {
+      shader_heap_trimmed = 1;
+      (void)malloc_trim(0);
+    }
   }
 }
 
@@ -2102,7 +2119,8 @@ internal void setup_pipewire_video(struct Data *data) {
 
   // 6945795ns->s for my primary monitor
   // TODO: get this number dynamically from pipewire
-  data->ffmpeg_video.time_base = (AVRational){.num = 1'389'159, .den = 200'000'000};
+  // data->ffmpeg_video.time_base = (AVRational){.num = 1'389'159, .den = 200'000'000};
+  data->ffmpeg_video.time_base = (AVRational){.num = 1, .den = 60};
 
   init_vulkan_device(&data->ffmpeg_video);
   const VkFormat *vk_formats = av_vkfmt_from_pixfmt(AV_PIX_FMT_BGRA);
